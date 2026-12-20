@@ -1,11 +1,11 @@
 #include "WorkspaceLabels.hpp"
+#include "WorkspaceLabelsCore.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cmath>
-#include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -13,7 +13,6 @@
 #include <numbers>
 #include <sstream>
 #include <string_view>
-#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -64,14 +63,14 @@ struct SResolverIndex {
     std::unordered_set<std::string>                  verifiedAbsIcons;
 };
 
-struct SAppEntry {
-    std::string key;
-    std::string displayName;
-    std::string iconPath;
-    int         count = 1;
-};
-
 using TCairoSurfacePtr = std::shared_ptr<cairo_surface_t>;
+
+struct SAppEntry {
+    std::string      key;
+    std::string      displayName;
+    TCairoSurfacePtr iconSurface;
+    int              count = 1;
+};
 
 std::string toLower(std::string s) {
     std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -244,36 +243,150 @@ int iconCandidateScore(const fs::path& p, size_t themeOrder) {
     return score;
 }
 
+SDecodedIcon surfaceToDecodedIcon(cairo_surface_t* surf, int width, int height) {
+    SDecodedIcon out;
+    if (!surf || width <= 0 || height <= 0 || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS)
+        return out;
+
+    cairo_surface_flush(surf);
+    const unsigned char* data   = cairo_image_surface_get_data(surf);
+    const int            stride = cairo_image_surface_get_stride(surf);
+    if (!data || stride <= 0)
+        return out;
+
+    const size_t byteCount = static_cast<size_t>(stride) * static_cast<size_t>(height);
+    out.width              = width;
+    out.height             = height;
+    out.stride             = stride;
+    out.pixels.assign(data, data + byteCount);
+    out.ok = true;
+    return out;
+}
+
+SDecodedIcon decodeSvgToBuffer(const std::string& path, int sizePx) {
+    GError*     error  = nullptr;
+    RsvgHandle* handle = rsvg_handle_new_from_file(path.c_str(), &error);
+    if (!handle) {
+        if (error)
+            g_error_free(error);
+        return {};
+    }
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, sizePx, sizePx);
+    cairo_t*         cr   = cairo_create(surf);
+
+    RsvgRectangle  viewport{0.0, 0.0, static_cast<double>(sizePx), static_cast<double>(sizePx)};
+    const gboolean ok = rsvg_handle_render_document(handle, cr, &viewport, &error);
+    if (error)
+        g_error_free(error);
+
+    cairo_destroy(cr);
+    g_object_unref(handle);
+
+    SDecodedIcon decoded;
+    if (ok)
+        decoded = surfaceToDecodedIcon(surf, sizePx, sizePx);
+
+    cairo_surface_destroy(surf);
+    return decoded;
+}
+
+SDecodedIcon decodePngToBuffer(const std::string& path, int sizePx) {
+    cairo_surface_t* raw = cairo_image_surface_create_from_png(path.c_str());
+    if (!raw || cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS) {
+        if (raw)
+            cairo_surface_destroy(raw);
+        return {};
+    }
+
+    const int w = cairo_image_surface_get_width(raw);
+    const int h = cairo_image_surface_get_height(raw);
+    if (w <= 0 || h <= 0) {
+        cairo_surface_destroy(raw);
+        return {};
+    }
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, sizePx, sizePx);
+    cairo_t*         cr   = cairo_create(surf);
+
+    const double scale = std::min(static_cast<double>(sizePx) / w, static_cast<double>(sizePx) / h);
+    const double ox    = (sizePx - w * scale) * 0.5;
+    const double oy    = (sizePx - h * scale) * 0.5;
+
+    cairo_translate(cr, ox, oy);
+    cairo_scale(cr, scale, scale);
+    cairo_set_source_surface(cr, raw, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
+    cairo_paint(cr);
+
+    cairo_destroy(cr);
+    cairo_surface_destroy(raw);
+
+    SDecodedIcon decoded = surfaceToDecodedIcon(surf, sizePx, sizePx);
+    cairo_surface_destroy(surf);
+    return decoded;
+}
+
+SDecodedIcon decodeIconToBuffer(const std::string& path, int sizePx) {
+    if (path.empty() || sizePx <= 0)
+        return {};
+
+    const auto ext = toLower(fs::path(path).extension().string());
+    if (ext == ".svg")
+        return decodeSvgToBuffer(path, sizePx);
+    if (ext == ".png")
+        return decodePngToBuffer(path, sizePx);
+    return {};
+}
+
 class CAppResolver {
   public:
+    using TCore = CWorkspaceLabelsCore<SResolverIndex>;
+
     static CAppResolver& instance() {
         static CAppResolver inst;
         return inst;
     }
+
+    CAppResolver()
+        : m_core(
+              [this](uint64_t targetGen, const TCore::TShouldAbortFn& shouldAbort) {
+                  SIndexConfig cfg;
+                  {
+                      std::lock_guard<std::mutex> lock(m_cfgMutex);
+                      cfg = m_pendingConfig;
+                  }
+                  return std::make_shared<const SResolverIndex>(buildIndex(cfg, targetGen, shouldAbort));
+              },
+              [](const std::string& path, int sizePx) { return decodeIconToBuffer(path, sizePx); }) {}
 
     ~CAppResolver() {
         shutdown();
     }
 
     // Must be called strictly on the render thread.
-    // Lazily starts background indexing and syncs render-thread caches when a new index publishes.
+    // Lazily starts background indexing, drains decoded icons, and syncs render-thread caches.
     uint64_t syncRenderCaches() {
-        ensureIndexingStarted();
-
-        const uint64_t pubGen       = m_publishedGeneration.load(std::memory_order_acquire);
-        const bool     clearPending = m_clearRenderCachesPending.exchange(false, std::memory_order_acq_rel);
-
-        if (pubGen != m_renderCacheGen || clearPending) {
-            if (pubGen != m_renderCacheGen) {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_cachedIndex    = m_index;
-                m_renderCacheGen = m_publishedGeneration.load(std::memory_order_relaxed);
+        if (m_core.isDirty()) {
+            auto cfg = captureIndexConfig();
+            {
+                std::lock_guard<std::mutex> lock(m_cfgMutex);
+                m_pendingConfig = std::move(cfg);
             }
+        }
+
+        auto sync = m_core.syncRenderCaches();
+        if (sync.clearCaches) {
             m_iconPathCache.clear();
             m_iconSurfaceCache.clear();
         }
+        if (sync.indexChanged)
+            m_cachedIndex = std::move(sync.index);
 
-        return m_renderCacheGen;
+        for (const auto& decoded : sync.readyIcons)
+            storeDecodedIcon(decoded);
+
+        return sync.generation;
     }
 
     // Must be called strictly on the render thread after syncRenderCaches().
@@ -351,179 +464,101 @@ class CAppResolver {
     }
 
     // Must be called strictly on the render thread.
-    TCairoSurfacePtr loadIconSurface(const std::string& iconPath, int sizePx) {
+    // Returns cached icon surface (or nullptr if negative-cached or pending decode).
+    TCairoSurfacePtr requestIconSurface(const std::string& iconPath, int sizePx) {
         if (iconPath.empty() || sizePx <= 0)
             return nullptr;
 
-        const std::string cacheKey = iconPath + "#" + std::to_string(sizePx);
+        const std::string cacheKey = TCore::iconCacheKey(iconPath, sizePx);
         if (const auto* cached = m_iconSurfaceCache.find(cacheKey))
             return *cached;
 
-        TCairoSurfacePtr result;
-        const auto       ext = toLower(fs::path(iconPath).extension().string());
-
-        if (ext == ".svg") {
-            result = loadSvg(iconPath, sizePx);
-        } else if (ext == ".png") {
-            result = loadPng(iconPath, sizePx);
-        }
-
-        const size_t entryBytes = result ? static_cast<size_t>(sizePx) * static_cast<size_t>(sizePx) * 4 : (cacheKey.size() + 64);
-        m_iconSurfaceCache.put(cacheKey, result, entryBytes);
-        return result;
+        m_core.enqueueIconDecode(iconPath, sizePx);
+        return nullptr;
     }
 
     void clearCache() {
-        const auto cfg = captureIndexConfig();
-
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_shuttingDown)
-                return;
-
-            m_pendingConfig = cfg;
-            ++m_requestedGeneration;
-            m_activeTargetGen.store(m_requestedGeneration, std::memory_order_release);
-            m_startedAtomic.store(true, std::memory_order_release);
-            m_clearRenderCachesPending.store(true, std::memory_order_release);
-
-            if (!m_worker.joinable())
-                m_worker = std::thread([this] { workerLoop(); });
-        }
-
-        m_cv.notify_all();
+        m_core.clearCache();
     }
 
     bool consumeIndexUpdated() {
-        return m_indexUpdated.exchange(false, std::memory_order_acq_rel);
+        return m_core.consumeAssetsUpdated();
     }
 
     uint64_t indexGeneration() const {
-        return m_publishedGeneration.load(std::memory_order_acquire);
+        return m_core.indexGeneration();
     }
 
     void shutdown() {
-        std::thread workerToJoin;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_shuttingDown = true;
-            m_stopRequested = true;
-            m_shuttingDownAtomic.store(true, std::memory_order_release);
-            m_stopAtomic.store(true, std::memory_order_release);
-            workerToJoin = std::move(m_worker);
-        }
-
-        m_cv.notify_all();
-        if (workerToJoin.joinable())
-            workerToJoin.join();
-
+        m_core.shutdown();
         m_iconSurfaceCache.clear();
         m_iconPathCache.clear();
         m_cachedIndex.reset();
-
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_index.reset();
     }
 
   private:
-    // Shared state protected by m_mutex (except atomics).
-    std::mutex                          m_mutex;
-    std::condition_variable             m_cv;
-    std::thread                         m_worker;
-    bool                                m_shuttingDown        = false;
-    bool                                m_stopRequested       = false;
-    uint64_t                            m_requestedGeneration = 0;
-    uint64_t                            m_lastAttemptedGen    = 0;
-    SIndexConfig                        m_pendingConfig;
-    std::shared_ptr<const SResolverIndex> m_index;
-
-    std::atomic<bool>                   m_startedAtomic{false};
-    std::atomic<bool>                   m_shuttingDownAtomic{false};
-    std::atomic<bool>                   m_stopAtomic{false};
-    std::atomic<uint64_t>               m_activeTargetGen{0};
-    std::atomic<uint64_t>               m_publishedGeneration{0};
-    std::atomic<bool>                   m_indexUpdated{false};
-    std::atomic<bool>                   m_clearRenderCachesPending{false};
+    std::mutex   m_cfgMutex;
+    SIndexConfig m_pendingConfig;
+    TCore        m_core;
 
     // Render-thread-only caches (ensures Cairo surfaces are created/destroyed only on render thread).
-    std::shared_ptr<const SResolverIndex>       m_cachedIndex;
-    uint64_t                                    m_renderCacheGen = 0;
-    CLruCache<std::string, std::string>         m_iconPathCache{kIconPathCacheMaxEntries, kIconPathCacheMaxBytes};
-    CLruCache<std::string, TCairoSurfacePtr>    m_iconSurfaceCache{kIconSurfaceCacheMaxEntries, kIconSurfaceCacheMaxBytes};
+    std::shared_ptr<const SResolverIndex>    m_cachedIndex;
+    CLruCache<std::string, std::string>      m_iconPathCache{kIconPathCacheMaxEntries, kIconPathCacheMaxBytes};
+    CLruCache<std::string, TCairoSurfacePtr> m_iconSurfaceCache{kIconSurfaceCacheMaxEntries, kIconSurfaceCacheMaxBytes};
 
-    void ensureIndexingStarted() {
-        if (m_startedAtomic.load(std::memory_order_acquire) || m_shuttingDownAtomic.load(std::memory_order_acquire))
+    void storeDecodedIcon(const SDecodedIcon& decoded) {
+        if (!decoded.ok || decoded.width <= 0 || decoded.height <= 0 || decoded.stride <= 0 ||
+            decoded.pixels.size() < static_cast<size_t>(decoded.stride) * static_cast<size_t>(decoded.height)) {
+            m_iconSurfaceCache.put(decoded.key, nullptr, decoded.key.size() + 64);
             return;
-
-        const auto cfg = captureIndexConfig();
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_shuttingDown || m_worker.joinable() || m_requestedGeneration > 0)
-                return;
-
-            m_pendingConfig = cfg;
-            m_requestedGeneration = 1;
-            m_activeTargetGen.store(1, std::memory_order_release);
-            m_startedAtomic.store(true, std::memory_order_release);
-            m_worker = std::thread([this] { workerLoop(); });
         }
-    }
 
-    bool shouldAbort(uint64_t targetGen) const {
-        return m_stopAtomic.load(std::memory_order_acquire) ||
-               m_activeTargetGen.load(std::memory_order_acquire) != targetGen;
-    }
-
-    void workerLoop() {
-        while (true) {
-            uint64_t     targetGen = 0;
-            SIndexConfig cfg;
-
-            {
-                std::unique_lock<std::mutex> lock(m_mutex);
-                m_cv.wait(lock, [&] { return m_stopRequested || m_requestedGeneration > m_lastAttemptedGen; });
-                if (m_stopRequested)
-                    return;
-
-                targetGen          = m_requestedGeneration;
-                cfg                = m_pendingConfig;
-                m_lastAttemptedGen = targetGen;
-            }
-
-            auto newIndex = std::make_shared<SResolverIndex>(buildIndex(cfg, targetGen));
-
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_stopRequested)
-                    return;
-                if (m_requestedGeneration != targetGen)
-                    continue;
-
-                m_index = std::move(newIndex);
-                m_publishedGeneration.store(targetGen, std::memory_order_release);
-                m_indexUpdated.store(true, std::memory_order_release);
-            }
+        cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, decoded.width, decoded.height);
+        if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+            if (surf)
+                cairo_surface_destroy(surf);
+            m_iconSurfaceCache.put(decoded.key, nullptr, decoded.key.size() + 64);
+            return;
         }
+
+        unsigned char* dst       = cairo_image_surface_get_data(surf);
+        const int      dstStride = cairo_image_surface_get_stride(surf);
+        if (!dst || dstStride <= 0) {
+            cairo_surface_destroy(surf);
+            m_iconSurfaceCache.put(decoded.key, nullptr, decoded.key.size() + 64);
+            return;
+        }
+
+        const int copyBytes = std::min(dstStride, decoded.stride);
+        for (int y = 0; y < decoded.height; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * static_cast<size_t>(dstStride),
+                        decoded.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(decoded.stride),
+                        static_cast<size_t>(copyBytes));
+        }
+        cairo_surface_mark_dirty(surf);
+
+        const size_t entryBytes = static_cast<size_t>(dstStride) * static_cast<size_t>(decoded.height);
+        m_iconSurfaceCache.put(decoded.key, TCairoSurfacePtr(surf, cairo_surface_destroy), entryBytes);
     }
 
-    SResolverIndex buildIndex(const SIndexConfig& cfg, uint64_t targetGen) const {
+    SResolverIndex buildIndex(const SIndexConfig& cfg, const uint64_t /*targetGen*/, const TCore::TShouldAbortFn& shouldAbort) const {
         SResolverIndex index;
 
-        buildDesktopIndex(index, cfg, targetGen);
-        if (shouldAbort(targetGen))
+        buildDesktopIndex(index, cfg, shouldAbort);
+        if (shouldAbort())
             return index;
 
         std::vector<fs::path> iconThemeDirs;
         std::vector<fs::path> pixmapDirs;
-        collectIconThemes(cfg, iconThemeDirs, pixmapDirs, targetGen);
-        if (shouldAbort(targetGen))
+        collectIconThemes(cfg, iconThemeDirs, pixmapDirs, shouldAbort);
+        if (shouldAbort())
             return index;
 
-        buildIconIndex(index, iconThemeDirs, pixmapDirs, targetGen);
+        buildIconIndex(index, iconThemeDirs, pixmapDirs, shouldAbort);
         return index;
     }
 
-    void buildDesktopIndex(SResolverIndex& index, const SIndexConfig& cfg, uint64_t targetGen) const {
+    void buildDesktopIndex(SResolverIndex& index, const SIndexConfig& cfg, const TCore::TShouldAbortFn& shouldAbort) const {
         std::vector<fs::path> appDirs;
 
         if (!cfg.dataHome.empty())
@@ -540,7 +575,7 @@ class CAppResolver {
         addUniquePath(appDirs, "/var/lib/flatpak/exports/share/applications");
 
         for (const auto& dir : appDirs) {
-            if (shouldAbort(targetGen))
+            if (shouldAbort())
                 return;
 
             std::error_code dirEc;
@@ -550,7 +585,7 @@ class CAppResolver {
             std::error_code iterEc;
             for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, iterEc);
                  !iterEc && it != fs::recursive_directory_iterator(); it.increment(iterEc)) {
-                if (shouldAbort(targetGen))
+                if (shouldAbort())
                     return;
 
                 std::error_code fileEc;
@@ -692,7 +727,7 @@ class CAppResolver {
         return {};
     }
 
-    void collectIconThemes(const SIndexConfig& cfg, std::vector<fs::path>& iconThemeDirs, std::vector<fs::path>& pixmapDirs, uint64_t targetGen) const {
+    void collectIconThemes(const SIndexConfig& cfg, std::vector<fs::path>& iconThemeDirs, std::vector<fs::path>& pixmapDirs, const TCore::TShouldAbortFn& shouldAbort) const {
         std::vector<fs::path> iconRoots;
 
         if (!cfg.home.empty())
@@ -727,7 +762,7 @@ class CAppResolver {
         std::unordered_set<std::string> visited;
 
         for (size_t i = 0; i < queue.size(); ++i) {
-            if (shouldAbort(targetGen))
+            if (shouldAbort())
                 return;
 
             const auto themeName = queue[i];
@@ -735,7 +770,7 @@ class CAppResolver {
                 continue;
 
             for (const auto& root : iconRoots) {
-                if (shouldAbort(targetGen))
+                if (shouldAbort())
                     return;
 
                 std::error_code ec;
@@ -765,7 +800,7 @@ class CAppResolver {
         return {};
     }
 
-    void buildIconIndex(SResolverIndex& index, const std::vector<fs::path>& iconThemeDirs, const std::vector<fs::path>& pixmapDirs, uint64_t targetGen) const {
+    void buildIconIndex(SResolverIndex& index, const std::vector<fs::path>& iconThemeDirs, const std::vector<fs::path>& pixmapDirs, const TCore::TShouldAbortFn& shouldAbort) const {
         static const std::vector<std::string> subdirs = {
             "scalable/apps",
             "apps/scalable",
@@ -818,7 +853,7 @@ class CAppResolver {
         };
 
         auto indexFlatDir = [&](const fs::path& dir, size_t themeOrder, size_t subOrder, bool allowNoExt) {
-            if (shouldAbort(targetGen))
+            if (shouldAbort())
                 return;
 
             std::error_code dirEc;
@@ -828,7 +863,7 @@ class CAppResolver {
             std::error_code iterEc;
             for (auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, iterEc);
                  !iterEc && it != fs::directory_iterator(); it.increment(iterEc)) {
-                if (shouldAbort(targetGen))
+                if (shouldAbort())
                     return;
 
                 std::error_code fileEc;
@@ -860,7 +895,7 @@ class CAppResolver {
 
         for (size_t i = 0; i < iconThemeDirs.size(); ++i) {
             for (size_t j = 0; j < subdirs.size(); ++j) {
-                if (shouldAbort(targetGen))
+                if (shouldAbort())
                     return;
                 indexFlatDir(iconThemeDirs[i] / subdirs[j], i, j, false);
             }
@@ -868,74 +903,10 @@ class CAppResolver {
 
         const size_t pixmapThemeOrder = iconThemeDirs.size();
         for (size_t i = 0; i < pixmapDirs.size(); ++i) {
-            if (shouldAbort(targetGen))
+            if (shouldAbort())
                 return;
             indexFlatDir(pixmapDirs[i], pixmapThemeOrder, i, true);
         }
-    }
-
-    TCairoSurfacePtr loadSvg(const std::string& path, int sizePx) {
-        GError*     error  = nullptr;
-        RsvgHandle* handle = rsvg_handle_new_from_file(path.c_str(), &error);
-        if (!handle) {
-            if (error)
-                g_error_free(error);
-            return nullptr;
-        }
-
-        cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, sizePx, sizePx);
-        cairo_t*         cr   = cairo_create(surf);
-
-        RsvgRectangle  viewport{0.0, 0.0, static_cast<double>(sizePx), static_cast<double>(sizePx)};
-        const gboolean ok = rsvg_handle_render_document(handle, cr, &viewport, &error);
-        if (error)
-            g_error_free(error);
-
-        cairo_destroy(cr);
-        g_object_unref(handle);
-
-        if (!ok) {
-            cairo_surface_destroy(surf);
-            return nullptr;
-        }
-
-        cairo_surface_flush(surf);
-        return TCairoSurfacePtr(surf, cairo_surface_destroy);
-    }
-
-    TCairoSurfacePtr loadPng(const std::string& path, int sizePx) {
-        cairo_surface_t* raw = cairo_image_surface_create_from_png(path.c_str());
-        if (!raw || cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS) {
-            if (raw)
-                cairo_surface_destroy(raw);
-            return nullptr;
-        }
-
-        const int w = cairo_image_surface_get_width(raw);
-        const int h = cairo_image_surface_get_height(raw);
-        if (w <= 0 || h <= 0) {
-            cairo_surface_destroy(raw);
-            return nullptr;
-        }
-
-        cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, sizePx, sizePx);
-        cairo_t*         cr   = cairo_create(surf);
-
-        const double scale = std::min(static_cast<double>(sizePx) / w, static_cast<double>(sizePx) / h);
-        const double ox    = (sizePx - w * scale) * 0.5;
-        const double oy    = (sizePx - h * scale) * 0.5;
-
-        cairo_translate(cr, ox, oy);
-        cairo_scale(cr, scale, scale);
-        cairo_set_source_surface(cr, raw, 0.0, 0.0);
-        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
-        cairo_paint(cr);
-
-        cairo_destroy(cr);
-        cairo_surface_destroy(raw);
-        cairo_surface_flush(surf);
-
-        return TCairoSurfacePtr(surf, cairo_surface_destroy);
     }
 };
 
@@ -1074,6 +1045,8 @@ SP<Render::ITexture> CWorkspaceLabels::getLabelTexture(const std::vector<PHLWIND
         m_cachedIndexGen = currentGen;
     }
 
+    const int iconSize = std::max(21, static_cast<int>(std::round(30.0 * scale)));
+
     std::vector<SAppEntry>                  entries;
     std::unordered_map<std::string, size_t> indexByKey;
 
@@ -1095,12 +1068,13 @@ SP<Render::ITexture> CWorkspaceLabels::getLabelTexture(const std::vector<PHLWIND
 
         const auto appInfo  = resolver.resolveApp(appID, initialAppID);
         const auto iconPath = resolver.resolveIconPath(appInfo.icon);
+        auto       iconSurf = resolver.requestIconSurface(iconPath, iconSize);
 
         indexByKey.emplace(key, entries.size());
         entries.push_back(SAppEntry{
             .key         = key,
             .displayName = appInfo.name.empty() ? rawKey : appInfo.name,
-            .iconPath    = iconPath,
+            .iconSurface = std::move(iconSurf),
             .count       = 1,
         });
     }
@@ -1117,13 +1091,14 @@ SP<Render::ITexture> CWorkspaceLabels::getLabelTexture(const std::vector<PHLWIND
         cacheKey += entry.key;
         cacheKey += ':';
         cacheKey += std::to_string(entry.count);
+        cacheKey += ':';
+        cacheKey += entry.iconSurface ? '1' : '0';
         cacheKey += ';';
     }
 
     if (const auto* cached = m_textureCache.find(cacheKey))
         return *cached;
 
-    const int    iconSize     = std::max(21, static_cast<int>(std::round(30.0 * scale)));
     const int    iconTextGap  = std::max(6, static_cast<int>(std::round(9.0 * scale)));
     const int    sepPad       = std::max(9, static_cast<int>(std::round(13.5 * scale)));
     const int    pad          = std::max(3, static_cast<int>(std::round(4.5 * scale)));
@@ -1162,7 +1137,7 @@ SP<Render::ITexture> CWorkspaceLabels::getLabelTexture(const std::vector<PHLWIND
             label += " ×" + std::to_string(entry.count);
 
         const auto [tw, th] = measureText(label);
-        auto      iconSurf  = resolver.loadIconSurface(entry.iconPath, iconSize);
+        auto      iconSurf  = entry.iconSurface;
         const int itemW     = (iconSurf ? iconSize + iconTextGap : 0) + tw;
         contentHeight       = std::max(contentHeight, th);
 
