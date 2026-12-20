@@ -4,7 +4,7 @@
 
 Fork of [yayuuu/hyprland-scroll-overview](https://github.com/yayuuu/hyprland-scroll-overview) (originally based on Vaxry's `hyprexpo`). The internal plugin name remains `scrolloverview` (`scrolloverview.so`, `plugin:scrolloverview:*`, `hl.plugin.scrolloverview.*`) for drop-in compatibility with upstream configs.
 
-https://github.com/user-attachments/assets/e5eb1ad2-79bc-492a-82cd-02cd8b960d3e
+https://github.com/user-attachments/assets/ec78f47c-dd42-408b-a43a-fd71fd5d58e4
 
 *(Upstream demo of the base overview; floors, Alt+Tab hold mode, and workspace labels are additions of this fork.)*
 
