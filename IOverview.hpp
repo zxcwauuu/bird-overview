@@ -26,9 +26,12 @@ class IOverview {
 
     virtual void  setClosing(bool closing) = 0;
 
+    virtual void  beginSwipe(bool createdByGesture) = 0;
     virtual void  resetSwipe()                = 0;
     virtual void  onSwipeUpdate(double delta) = 0;
     virtual void  onSwipeEnd()                = 0;
+    virtual void  onSwipeCancel()             = 0;
+    virtual void  invalidateLabels()          = 0;
 
     virtual void  close()                  = 0;
     virtual void  dismissTransient()                                = 0;
@@ -62,6 +65,9 @@ void                              clearScrollOverviews();
 void                              markCrossMonitorDragSession(IOverview* source, const SP<IOverview>& destination);
 bool                              closeCrossMonitorDragSession();
 void                              removeFromCrossMonitorDragSession(IOverview* overview);
+void                              addToAltTabSession(IOverview* overview);
+void                              removeFromAltTabSession(IOverview* overview);
+bool                              closeAltTabSession();
 
 // Current interaction/render context. The authoritative state is the registry.
 inline SP<IOverview> g_pScrollOverview;

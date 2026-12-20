@@ -67,7 +67,22 @@ static bool                g_scrollMoveMouseHookActive      = false;
 static bool                g_scrollMoveMouseHookUnavailable = false;
 static bool                g_scrollMoveMouseHookWarned      = false;
 static CHyprSignalListener g_configReloadHook;
+static CHyprSignalListener g_configPreReloadHook;
 static CHyprSignalListener g_nativeDragMouseMoveHook;
+static CHyprSignalListener g_renderPreHook;
+
+struct SRegisteredOverviewGesture {
+    size_t                    fingerCount    = 0;
+    eTrackpadGestureDirection direction      = TRACKPAD_GESTURE_DIR_NONE;
+    Input::ModifierMask       modMask        = Input::HL_MODIFIER_NONE;
+    float                     deltaScale     = 1.F;
+    bool                      disableInhibit = false;
+    bool                      operator==(const SRegisteredOverviewGesture& o) const {
+        return fingerCount == o.fingerCount && direction == o.direction && modMask == o.modMask &&
+            std::abs(deltaScale - o.deltaScale) < 0.0001F && disableInhibit == o.disableInhibit;
+    }
+};
+static std::vector<SRegisteredOverviewGesture> g_registeredGestures;
 
 static void failNotif(const std::string& reason);
 static void warnNativeDragUnavailable();
@@ -315,8 +330,11 @@ SOverviewOpenResult openOverview(PHLMONITOR monitor, bool swipe) {
     if (!monitor)
         return {};
 
-    if (const auto OVERVIEW = scrollOverviewForMonitor(monitor))
+    if (const auto OVERVIEW = scrollOverviewForMonitor(monitor)) {
+        if (!swipe && OVERVIEW->isClosing())
+            OVERVIEW->reopen();
         return {.overview = OVERVIEW, .created = false};
+    }
 
     if (!ensureScrollOverviewHooks())
         return {};
@@ -573,17 +591,36 @@ void* findFnOrThrow(const std::string& name, std::initializer_list<std::string_v
 // keyword and the Lua `scrolloverview.gesture` function so both configure the same gesture system.
 static std::expected<void, std::string> applyOverviewGesture(size_t fingerCount, eTrackpadGestureDirection direction, const std::string& action,
                                                              Input::ModifierMask modMask, float deltaScale, bool disableInhibit) {
+    if (!g_pTrackpadGestures)
+        return std::unexpected("trackpad gestures unavailable");
+
     if (fingerCount <= 1 || fingerCount >= 10)
         return std::unexpected(std::format("Invalid value {} for finger count", fingerCount));
 
     if (direction == TRACKPAD_GESTURE_DIR_NONE)
         return std::unexpected("Invalid direction");
 
-    if (action == "overview")
-        return g_pTrackpadGestures->addGesture(makeUnique<COverviewGesture>(), fingerCount, direction, modMask, deltaScale, disableInhibit);
+    const SRegisteredOverviewGesture ENTRY{
+        .fingerCount    = fingerCount,
+        .direction      = direction,
+        .modMask        = modMask,
+        .deltaScale     = deltaScale,
+        .disableInhibit = disableInhibit,
+    };
 
-    if (action == "unset")
-        return g_pTrackpadGestures->removeGesture(fingerCount, direction, modMask, deltaScale, disableInhibit);
+    if (action == "overview") {
+        auto res = g_pTrackpadGestures->addGesture(makeUnique<COverviewGesture>(), fingerCount, direction, modMask, deltaScale, disableInhibit);
+        if (res && std::ranges::find(g_registeredGestures, ENTRY) == g_registeredGestures.end())
+            g_registeredGestures.push_back(ENTRY);
+        return res;
+    }
+
+    if (action == "unset") {
+        auto res = g_pTrackpadGestures->removeGesture(fingerCount, direction, modMask, deltaScale, disableInhibit);
+        if (res)
+            std::erase(g_registeredGestures, ENTRY);
+        return res;
+    }
 
     return std::unexpected(std::format("Invalid gesture: {}", action));
 }
@@ -731,13 +768,29 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[scrolloverview] Failed enabling workspace change hook");
     }
 
-    static auto P = Event::bus()->m_events.render.pre.listen([](PHLMONITOR monitor) {
+    g_renderPreHook = Event::bus()->m_events.render.pre.listen([](PHLMONITOR monitor) {
+        if (CWorkspaceLabels::consumeIndexUpdated()) {
+            const auto overviews = scrollOverviews();
+            for (const auto& overview : overviews) {
+                if (overview)
+                    overview->damage();
+            }
+        }
         if (const auto overview = scrollOverviewForMonitor(monitor))
             overview->onPreRender();
     });
 
+    g_configPreReloadHook = Event::bus()->m_events.config.preReload.listen([] {
+        g_registeredGestures.clear();
+    });
+
     g_configReloadHook = Event::bus()->m_events.config.reloaded.listen([] {
         CWorkspaceLabels::clearResolverCache();
+        const auto overviews = scrollOverviews();
+        for (const auto& overview : overviews) {
+            if (overview)
+                overview->invalidateLabels();
+        }
         reconcileNativeDragHook();
     });
 
@@ -773,15 +826,19 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_unloading = true;
     ScrollOverview::Floors::shutdown();
     g_nativeDragMouseMoveHook.reset();
+    g_renderPreHook.reset();
     g_configReloadHook.reset();
+    g_configPreReloadHook.reset();
     if (g_pScrollChangeWorkspaceHook)
         g_pScrollChangeWorkspaceHook->unhook();
     clearScrollOverviews();
     disableScrollOverviewHooks();
+    CWorkspaceLabels::shutdown();
     OverviewWindow::cleanupDecorationRenderer();
 
-    if (g_pTrackpadGestures)
-        g_pTrackpadGestures->clearGestures();
-
-    HyprlandAPI::reloadConfig(); // re-adds built-in gestures cleared above
+    if (g_pTrackpadGestures) {
+        for (const auto& g : g_registeredGestures)
+            (void)g_pTrackpadGestures->removeGesture(g.fingerCount, g.direction, g.modMask, g.deltaScale, g.disableInhibit);
+    }
+    g_registeredGestures.clear();
 }

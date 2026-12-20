@@ -8,11 +8,15 @@
 #include <hyprland/src/helpers/signal/Signal.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/helpers/time/Time.hpp>
+#include <hyprland/src/devices/IKeyboard.hpp>
+#include <hyprland/src/devices/IPointer.hpp>
+#include <hyprland/src/devices/ITouch.hpp>
 #include <hyprland/src/input/Keys.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/render/Framebuffer.hpp>
 #include <hyprland/src/render/types.hpp>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,9 +48,12 @@ class CScrollOverview : public IOverview {
 
     void         setClosing(bool closing) override;
 
+    void         beginSwipe(bool createdByGesture) override;
     void         resetSwipe() override;
     void         onSwipeUpdate(double delta) override;
     void         onSwipeEnd() override;
+    void         onSwipeCancel() override;
+    void         invalidateLabels() override;
 
     // close without a selection
     void         close() override;
@@ -180,6 +187,16 @@ class CScrollOverview : public IOverview {
     void   scheduleMinimumPreviewFrame();
     void   schedulePreviewFrameAfter(std::chrono::milliseconds delay);
     void   scheduleRealtimePreviewFrame();
+    void   setupInputListeners();
+    void   setupLifecycleListeners();
+    void   onMouseMove(Vector2D pos, Event::SCallbackInfo& info);
+    void   onTouchMove(ITouch::SMotionEvent event, Event::SCallbackInfo& info);
+    void   onMouseButton(IPointer::SButtonEvent event, Event::SCallbackInfo& info);
+    void   onCursorSelect(Event::SCallbackInfo& info);
+    void   onMouseAxis(IPointer::SAxisEvent event, Event::SCallbackInfo& info);
+    void   onKeyboardKey(IKeyboard::SKeyEvent event, Event::SCallbackInfo& info);
+    void   onAltTabKeyboardKey(IKeyboard::SKeyEvent event, Event::SCallbackInfo& info);
+    void   onDragKeyboardKey(IKeyboard::SKeyEvent event, Event::SCallbackInfo& info);
     void   releaseInputListeners();
     void   scheduleCloseRemoval();
     void   activateSubmapIfConfigured();
@@ -350,7 +367,25 @@ class CScrollOverview : public IOverview {
     CHyprSignalListener             workspaceCreatedHook;
     CHyprSignalListener             workspaceRemovedHook;
 
+    struct SSwipeSnapshot {
+        bool                createdByGesture = false;
+        bool                wasClosing       = false;
+        bool                swipeClosing     = false; // true iff closing an already-open overview
+        float               initialScale     = 1.F;
+        float               initialScaleGoal = 1.F;
+        Vector2D            initialViewOffset     = {};
+        Vector2D            initialViewOffsetGoal = {};
+        size_t              initialViewportWorkspace = 0;
+        PHLWORKSPACEREF     initialStartedOn;
+        PHLWORKSPACEREF     initialActiveWorkspace;
+        PHLWINDOWREF        initialCloseOnWindow;
+        std::string         initialFocusSyncedFromWorkspaceKey;
+        bool                initialAltTabMode    = false;
+        Input::ModifierMask initialAltTabHoldMod = Input::HL_MODIFIER_ALT;
+    };
+
     bool                             swipe = false;
+    std::optional<SSwipeSnapshot>    m_swipeSnapshot;
 
     uint32_t                         lastScrollStepTimeMs = 0;      // event time of the last discrete scroll step, for scroll_event_delay throttling
 

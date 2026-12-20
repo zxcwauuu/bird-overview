@@ -3,7 +3,6 @@
 #include "scrollOverview.hpp"
 #include "OverviewOpen.hpp"
 
-#include <algorithm>
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/output/Monitor.hpp>
@@ -22,10 +21,7 @@ void COverviewGesture::begin(const ITrackpadGesture::STrackpadGestureBegin& e) {
     if (!overview)
         return;
 
-    if (!created) {
-        overview->selectHoveredWorkspace();
-        overview->setClosing(true);
-    }
+    overview->beginSwipe(created);
 
     m_overview          = overview;
     g_pScrollOverview = overview;
@@ -50,12 +46,12 @@ void COverviewGesture::update(const ITrackpadGesture::STrackpadGestureUpdate& e)
 }
 
 void COverviewGesture::end(const ITrackpadGesture::STrackpadGestureEnd& e) {
-    const auto OVERVIEW = m_overview.lock();
-    if (OVERVIEW)
-        OVERVIEW->onSwipeEnd();
-
-    // Re-check the same instance since onSwipeEnd can finish its close.
-    if (std::ranges::find(scrollOverviews(), OVERVIEW) != scrollOverviews().end())
-        OVERVIEW->resetSwipe();
+    const bool CANCELLED = (e.swipe && e.swipe->cancelled) || (e.pinch && e.pinch->cancelled);
+    if (const auto OVERVIEW = m_overview.lock()) {
+        if (CANCELLED)
+            OVERVIEW->onSwipeCancel();
+        else
+            OVERVIEW->onSwipeEnd();
+    }
     m_overview.reset();
 }
