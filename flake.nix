@@ -72,6 +72,7 @@
                     inputsFrom = [config.packages.scrolloverview];
 
                     nativeBuildInputs = with pkgs; [
+                        cmake
                         meson
                         clang-tools
                         ninja
