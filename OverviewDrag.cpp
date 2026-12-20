@@ -169,7 +169,8 @@ static bool moveOverviewScrollingTargetToWorkspaceEdge(const SP<Layout::ITarget>
         return false;
 
     const auto ALGO = overviewScrollingAlgorithmForTarget(target);
-    if (!ALGO || !ALGO->m_scrollingData)
+    const auto DATA = ScrollOverview::Compat::scrollingData(ALGO);
+    if (!DATA)
         return false;
 
     const auto TDATA = ALGO->dataFor(target);
@@ -183,14 +184,14 @@ static bool moveOverviewScrollingTargetToWorkspaceEdge(const SP<Layout::ITarget>
     const auto SRC_COL_WIDTH = SRC_COL->getColumnWidth();
     SRC_COL->remove(target);
 
-    const bool    REVERSED     = ALGO->m_scrollingData->controller && ALGO->m_scrollingData->controller->isReversed();
+    const bool    REVERSED     = DATA->controller && DATA->controller->isReversed();
     const bool    INSERT_FIRST = REVERSED ? side > 0 : side < 0;
-    const int64_t INSERT_AFTER = INSERT_FIRST ? -1 : sc<int64_t>(ALGO->m_scrollingData->columns.size()) - 1;
-    const auto    NEW_COL      = ALGO->m_scrollingData->add(INSERT_AFTER, SRC_COL_WIDTH);
+    const int64_t INSERT_AFTER = INSERT_FIRST ? -1 : sc<int64_t>(DATA->columns.size()) - 1;
+    const auto    NEW_COL      = DATA->add(INSERT_AFTER, SRC_COL_WIDTH);
     NEW_COL->add(TDATA);
-    ALGO->m_scrollingData->centerOrFitCol(NEW_COL);
-    ALGO->m_scrollingData->recalculate();
-    ALGO->focusTargetUpdate(target);
+    DATA->centerOrFitCol(NEW_COL);
+    DATA->recalculate();
+    ScrollOverview::Compat::focusScrollingTarget(ALGO, target);
 
     return true;
 }
@@ -200,7 +201,8 @@ static bool moveOverviewScrollingTargetNextToWindow(const SP<Layout::ITarget>& t
         return false;
 
     const auto ALGO = overviewScrollingAlgorithmForTarget(target);
-    if (!ALGO || !ALGO->m_scrollingData)
+    const auto DATA = ScrollOverview::Compat::scrollingData(ALGO);
+    if (!DATA)
         return false;
 
     const auto TDATA      = ALGO->dataFor(target);
@@ -213,7 +215,7 @@ static bool moveOverviewScrollingTargetNextToWindow(const SP<Layout::ITarget>& t
     if (!SRC_COL || !ANCHOR_COL)
         return false;
 
-    const bool PRIMARYHORIZONTAL = ALGO->m_scrollingData->controller && ALGO->m_scrollingData->controller->isPrimaryHorizontal();
+    const bool PRIMARYHORIZONTAL = DATA->controller && DATA->controller->isPrimaryHorizontal();
     const bool MOVINGCOLUMN      = PRIMARYHORIZONTAL ? direction == "l" || direction == "r" : direction == "u" || direction == "d";
     const bool STACKINGCOLUMN    = PRIMARYHORIZONTAL ? direction == "u" || direction == "d" : direction == "l" || direction == "r";
 
@@ -221,18 +223,18 @@ static bool moveOverviewScrollingTargetNextToWindow(const SP<Layout::ITarget>& t
         const auto SRC_COL_WIDTH = SRC_COL->getColumnWidth();
         SRC_COL->remove(target);
 
-        const auto ANCHOR_COL_IDX = ALGO->m_scrollingData->idx(ANCHOR_COL);
+        const auto ANCHOR_COL_IDX = DATA->idx(ANCHOR_COL);
         if (ANCHOR_COL_IDX < 0)
             return false;
 
-        const bool    REVERSED      = ALGO->m_scrollingData->controller && ALGO->m_scrollingData->controller->isReversed();
+        const bool    REVERSED      = DATA->controller && DATA->controller->isReversed();
         const bool    INSERT_BEFORE = REVERSED ? (direction == "r" || direction == "d") : (direction == "l" || direction == "u");
         const int64_t INSERT_AFTER  = INSERT_BEFORE ? ANCHOR_COL_IDX - 1 : ANCHOR_COL_IDX;
-        const auto    NEW_COL      = ALGO->m_scrollingData->add(INSERT_AFTER, SRC_COL_WIDTH);
+        const auto    NEW_COL      = DATA->add(INSERT_AFTER, SRC_COL_WIDTH);
         NEW_COL->add(TDATA);
-        ALGO->m_scrollingData->centerOrFitCol(NEW_COL);
-        ALGO->m_scrollingData->recalculate();
-        ALGO->focusTargetUpdate(target);
+        DATA->centerOrFitCol(NEW_COL);
+        DATA->recalculate();
+        ScrollOverview::Compat::focusScrollingTarget(ALGO, target);
 
         return true;
     }
@@ -246,9 +248,9 @@ static bool moveOverviewScrollingTargetNextToWindow(const SP<Layout::ITarget>& t
     const bool INSERT_BEFORE = direction == "l" || direction == "u";
     const int  INSERT_AFTER  = INSERT_BEFORE ? sc<int>(ANCHOR_IDX) - 1 : sc<int>(ANCHOR_IDX);
     ANCHOR_COL->add(TDATA, INSERT_AFTER);
-    ALGO->m_scrollingData->centerOrFitCol(ANCHOR_COL);
-    ALGO->m_scrollingData->recalculate();
-    ALGO->focusTargetUpdate(target);
+    DATA->centerOrFitCol(ANCHOR_COL);
+    DATA->recalculate();
+    ScrollOverview::Compat::focusScrollingTarget(ALGO, target);
 
     return true;
 }
@@ -360,10 +362,11 @@ CDropIndicator::SDropAnchor CScrollOverview::dropAnchorAtOverviewCursorOnWorkspa
         return result;
     }
 
-    const auto ALGO = overviewScrollingAlgorithmForWorkspace(WORKSPACE);
-    const bool PRIMARYHORIZONTAL = ALGO && ALGO->m_scrollingData && ALGO->m_scrollingData->controller && ALGO->m_scrollingData->controller->isPrimaryHorizontal();
+    const auto ALGO              = overviewScrollingAlgorithmForWorkspace(WORKSPACE);
+    const auto SCROLLINGDATA     = ScrollOverview::Compat::scrollingData(ALGO);
+    const bool PRIMARYHORIZONTAL = SCROLLINGDATA && SCROLLINGDATA->controller && SCROLLINGDATA->controller->isPrimaryHorizontal();
     const auto pointsToOriginalStackSlot = [&](const PHLWINDOW& anchor, const std::string& direction) {
-        if (!ALGO || !ALGO->m_scrollingData || !ALGO->m_scrollingData->controller || !ignoredWindow || DRAGCONTEXT->dragOriginalOverviewBox.empty() ||
+        if (!SCROLLINGDATA || !SCROLLINGDATA->controller || !ignoredWindow || DRAGCONTEXT->dragOriginalOverviewBox.empty() ||
             WORKSPACE != DRAGCONTEXT->dragOriginalWorkspace.lock() || !anchor || !anchor->layoutTarget() || !ignoredWindow->layoutTarget())
             return false;
 
@@ -389,7 +392,7 @@ CDropIndicator::SDropAnchor CScrollOverview::dropAnchorAtOverviewCursorOnWorkspa
         return (ANCHORPREVIOUS && direction == "r") || (!ANCHORPREVIOUS && direction == "l");
     };
     const auto pointsToOriginalColumnSlot = [&](const PHLWINDOW& anchor, const std::string& direction) {
-        if (!ALGO || !ALGO->m_scrollingData || !ALGO->m_scrollingData->controller || !ignoredWindow || DRAGCONTEXT->dragOriginalOverviewBox.empty() ||
+        if (!SCROLLINGDATA || !SCROLLINGDATA->controller || !ignoredWindow || DRAGCONTEXT->dragOriginalOverviewBox.empty() ||
             WORKSPACE != DRAGCONTEXT->dragOriginalWorkspace.lock() || !anchor || !anchor->layoutTarget() || !ignoredWindow->layoutTarget())
             return false;
 
@@ -400,8 +403,8 @@ CDropIndicator::SDropAnchor CScrollOverview::dropAnchorAtOverviewCursorOnWorkspa
         if (!ANCHORCOL || !ORIGINALCOL || ORIGINALCOL->targetDatas.size() != 1)
             return false;
 
-        const auto ANCHORCOLIDX   = ALGO->m_scrollingData->idx(ANCHORCOL);
-        const auto ORIGINALCOLIDX = ALGO->m_scrollingData->idx(ORIGINALCOL);
+        const auto ANCHORCOLIDX   = SCROLLINGDATA->idx(ANCHORCOL);
+        const auto ORIGINALCOLIDX = SCROLLINGDATA->idx(ORIGINALCOL);
         if (ANCHORCOLIDX < 0 || ORIGINALCOLIDX < 0 || ANCHORCOLIDX == ORIGINALCOLIDX)
             return false;
 
@@ -444,7 +447,7 @@ CDropIndicator::SDropAnchor CScrollOverview::dropAnchorAtOverviewCursorOnWorkspa
         return result;
     }
 
-    if (!ALGO || !ALGO->m_scrollingData || !ALGO->m_scrollingData->controller)
+    if (!SCROLLINGDATA || !SCROLLINGDATA->controller)
         return result;
 
     const auto POINTER   = PRIMARYHORIZONTAL ? sc<float>(lastMousePosLocal.x) : sc<float>(lastMousePosLocal.y);
@@ -577,8 +580,10 @@ void CScrollOverview::refreshDragOriginalOverviewBoxes() {
         return;
 
     Vector2D tapeDelta;
-    if (const auto ALGO = overviewScrollingAlgorithmForWorkspace(WORKSPACE); ALGO && ALGO->m_scrollingData && ALGO->m_scrollingData->controller)
-        tapeDelta = overviewScrollingCameraTranslation(ALGO) - dragOriginalTapeTranslation;
+    if (const auto ALGO = overviewScrollingAlgorithmForWorkspace(WORKSPACE)) {
+        if (const auto DATA = ScrollOverview::Compat::scrollingData(ALGO); DATA && DATA->controller)
+            tapeDelta = overviewScrollingCameraTranslation(ALGO) - dragOriginalTapeTranslation;
+    }
 
     auto visualBox = dragOriginalVisualBox;
     auto hitbox    = dragOriginalBox;
@@ -923,7 +928,8 @@ void CScrollOverview::updateScrollingPan() {
 
     const auto WORKSPACE = scrollingPanWorkspace.lock();
     const auto ALGO      = overviewScrollingAlgorithmForWorkspace(WORKSPACE);
-    if (!ALGO || !ALGO->m_scrollingData || !ALGO->m_scrollingData->controller) {
+    const auto DATA      = ScrollOverview::Compat::scrollingData(ALGO);
+    if (!DATA || !DATA->controller) {
         scrollingPanLastMouseLocal = lastMousePosLocal;
         return;
     }
@@ -931,13 +937,13 @@ void CScrollOverview::updateScrollingPan() {
     const auto DELTALOCAL = lastMousePosLocal - scrollingPanLastMouseLocal;
     const auto SAFEFACTOR = std::max(scale->value(), 0.01F) * std::max(MONITOR->m_scale, 0.01F);
     const auto DELTAGLOBAL = DELTALOCAL * (1.F / SAFEFACTOR);
-    const auto DELTA       = ALGO->m_scrollingData->controller->isPrimaryHorizontal() ? DELTAGLOBAL.x : DELTAGLOBAL.y;
+    const auto DELTA       = DATA->controller->isPrimaryHorizontal() ? DELTAGLOBAL.x : DELTAGLOBAL.y;
 
     if (std::abs(DELTA) > 0.01F) {
-        const double OFFSET = ALGO->m_scrollingData->controller->getOffset() - DELTA;
-        ALGO->m_scrollingData->controller->setOffset(OFFSET);
-        ALGO->m_scrollingData->lockedCameraOffset = OFFSET;
-        ALGO->m_scrollingData->recalculate(true);
+        const double OFFSET = DATA->controller->getOffset() - DELTA;
+        DATA->controller->setOffset(OFFSET);
+        DATA->lockedCameraOffset = OFFSET;
+        DATA->recalculate(true);
         scrollingPanLastMouseLocal = lastMousePosLocal;
         markBlurDirty();
         damage();
@@ -946,7 +952,8 @@ void CScrollOverview::updateScrollingPan() {
 
 void CScrollOverview::beginScrollingPan(PHLWORKSPACE workspace) {
     const auto ALGO = overviewScrollingAlgorithmForWorkspace(workspace);
-    if (!ALGO)
+    const auto DATA = ScrollOverview::Compat::scrollingData(ALGO);
+    if (!DATA)
         return;
 
     scrollingPanPointerDown    = true;
@@ -958,7 +965,7 @@ void CScrollOverview::beginScrollingPan(PHLWORKSPACE workspace) {
     if (scrollingPanInitialWindow && scrollingPanInitialWindow->m_workspace != workspace)
         scrollingPanInitialWindow.reset();
 
-    ALGO->m_scrollingData->lockedCameraOffset = ALGO->m_scrollingData->controller->getOffset();
+    DATA->lockedCameraOffset = DATA->controller->getOffset();
 
     if (Desktop::focusState()->window() && Desktop::focusState()->window()->m_workspace == workspace)
         Desktop::focusState()->fullWindowFocus(nullptr, Desktop::FOCUS_REASON_DESKTOP_STATE_CHANGE);
@@ -967,11 +974,11 @@ void CScrollOverview::beginScrollingPan(PHLWORKSPACE workspace) {
 void CScrollOverview::endScrollingPan() {
     const auto WORKSPACE = scrollingPanWorkspace.lock();
     const auto ALGO      = overviewScrollingAlgorithmForWorkspace(WORKSPACE);
-    if (ALGO) {
-        const double OFFSET = clampOverviewScrollingOffset(ALGO, ALGO->m_scrollingData->controller->getOffset());
-        ALGO->m_scrollingData->controller->setOffset(OFFSET);
-        ALGO->m_scrollingData->lockedCameraOffset.reset();
-        ALGO->m_scrollingData->recalculate();
+    if (const auto DATA = ScrollOverview::Compat::scrollingData(ALGO)) {
+        const double OFFSET = clampOverviewScrollingOffset(ALGO, DATA->controller->getOffset());
+        DATA->controller->setOffset(OFFSET);
+        DATA->lockedCameraOffset.reset();
+        DATA->recalculate();
     }
 
     scrollingPanPointerDown    = false;
@@ -1008,9 +1015,9 @@ void CScrollOverview::endWindowDrag() {
     const auto          DROPWORKSPACE     = dropOverview ? dropOverview->workspaceAtOverviewDropPoint(DROPPOINTLOCAL, &dropWorkspaceIdx, WINDOW) : PHLWORKSPACE{};
     const auto          DROPSCROLLINGALGO  = overviewScrollingAlgorithmForWorkspace(DROPWORKSPACE);
     const bool          DROPSCROLLINGLAYOUT = DROPSCROLLINGALGO != nullptr;
+    const auto          DROPSCROLLINGDATA  = ScrollOverview::Compat::scrollingData(DROPSCROLLINGALGO);
     const bool          DROPSCROLLINGPRIMARYHORIZONTAL =
-        DROPSCROLLINGALGO && DROPSCROLLINGALGO->m_scrollingData && DROPSCROLLINGALGO->m_scrollingData->controller &&
-        DROPSCROLLINGALGO->m_scrollingData->controller->isPrimaryHorizontal();
+        DROPSCROLLINGDATA && DROPSCROLLINGDATA->controller && DROPSCROLLINGDATA->controller->isPrimaryHorizontal();
     const auto          ORIGINALWORKSPACE = dragOriginalWorkspace.lock();
     const bool          MOVEWORKSPACE    = DROPWORKSPACE && DROPWORKSPACE != ORIGINALWORKSPACE;
     const auto          DRAGBOX          = DROPWORKSPACE ? dropOverview->draggedWindowBoxFor(WINDOW, dropWorkspaceIdx, DROPPOINTLOCAL, dragGrabRatio) : CBox{};

@@ -21,8 +21,6 @@
 #include <state/WorkspaceState.hpp>
 #include <hyprland/src/workspace/RegularWorkspace.hpp>
 #include <hyprland/src/workspace/query/Query.hpp>
-#define private public
-#define protected public
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/SceneResources.hpp>
 #include <hyprland/src/Compositor.hpp>
@@ -72,11 +70,10 @@
 #include <hyprland/src/render/decorations/CHyprGroupBarDecoration.hpp>
 #include <hyprland/src/render/decorations/DecorationPositioner.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
-#undef protected
-#undef private
 #include "Config.hpp"
 #include "DropIndicator.hpp"
 #include "FloorManager.hpp"
+#include "HyprlandCompat.hpp"
 #include "NativeDrag.hpp"
 #include "OverviewOpen.hpp"
 #include "OverviewPassElement.hpp"
@@ -194,14 +191,14 @@ inline Layout::Tiled::CScrollingAlgorithm* overviewScrollingAlgorithmForTarget(c
     if (!target || !target->space() || !target->space()->algorithm())
         return nullptr;
 
-    return dc<Layout::Tiled::CScrollingAlgorithm*>(target->space()->algorithm()->m_tiled.get());
+    return dc<Layout::Tiled::CScrollingAlgorithm*>(target->space()->algorithm()->tiledAlgo().get());
 }
 
 inline Layout::Tiled::CScrollingAlgorithm* overviewScrollingAlgorithmForWorkspace(const PHLWORKSPACE& workspace) {
     if (!workspace || !workspace->space() || !workspace->space()->algorithm())
         return nullptr;
 
-    return dc<Layout::Tiled::CScrollingAlgorithm*>(workspace->space()->algorithm()->m_tiled.get());
+    return dc<Layout::Tiled::CScrollingAlgorithm*>(workspace->space()->algorithm()->tiledAlgo().get());
 }
 
 inline bool isWorkspaceScrolling(const PHLWORKSPACE& workspace) {
@@ -209,20 +206,22 @@ inline bool isWorkspaceScrolling(const PHLWORKSPACE& workspace) {
 }
 
 inline Vector2D overviewScrollingCameraTranslation(Layout::Tiled::CScrollingAlgorithm* algorithm) {
-    if (!algorithm || !algorithm->m_scrollingData || !algorithm->m_scrollingData->controller)
+    const auto DATA = ScrollOverview::Compat::scrollingData(algorithm);
+    if (!DATA || !DATA->controller)
         return {};
 
-    const auto& CONTROLLER = algorithm->m_scrollingData->controller;
+    const auto& CONTROLLER = DATA->controller;
     const auto TRANSLATION = CONTROLLER->isReversed() ? CONTROLLER->getOffset() : -CONTROLLER->getOffset();
 
     return CONTROLLER->isPrimaryHorizontal() ? Vector2D{TRANSLATION, 0.F} : Vector2D{0.F, TRANSLATION};
 }
 
 inline double clampOverviewScrollingOffset(Layout::Tiled::CScrollingAlgorithm* algo, double offset) {
-    if (!algo || !algo->m_scrollingData)
+    const auto DATA = ScrollOverview::Compat::scrollingData(algo);
+    if (!DATA)
         return offset;
 
-    const double MAXOFFSET = std::max(0.0, algo->m_scrollingData->maxWidth() - algo->primaryViewportSize());
+    const double MAXOFFSET = std::max(0.0, DATA->maxWidth() - algo->primaryViewportSize());
     return std::clamp(offset, 0.0, MAXOFFSET);
 }
 
@@ -314,9 +313,11 @@ inline CBox getOverviewWorkspaceUsableBox(const PHLWORKSPACE& workspace, PHLMONI
     if (!workspace || !monitor)
         return {};
 
-    if (const auto ALGO = overviewScrollingAlgorithmForWorkspace(workspace); ALGO && ALGO->m_scrollingData && ALGO->m_scrollingData->controller) {
-        const auto USABLE = ALGO->usableArea();
-        return getOverviewBox(USABLE, monitor, scale, viewOffset, offset);
+    if (const auto ALGO = overviewScrollingAlgorithmForWorkspace(workspace)) {
+        if (const auto DATA = ScrollOverview::Compat::scrollingData(ALGO); DATA && DATA->controller) {
+            const auto USABLE = ALGO->usableArea();
+            return getOverviewBox(USABLE, monitor, scale, viewOffset, offset);
+        }
     }
 
     if (!workspace->space())

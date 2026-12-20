@@ -42,7 +42,7 @@ static bool layerHasOverviewAnimation(const PHLLS& layer) {
     if (!Desktop::View::validMapped(layer))
         return false;
 
-    return layer->positionAnimation()->isBeingAnimated() || layer->sizeAnimation()->isBeingAnimated() || layer->m_alpha.isBeingAnimated();
+    return layer->positionAnimation()->isBeingAnimated() || layer->sizeAnimation()->isBeingAnimated() || layer->alpha().isBeingAnimated();
 }
 
 static CBox getPinnedFloatingOverviewWindowBox(PHLMONITOR monitor, const PHLWINDOW& window, float targetOverviewScale, float animationProgress, float* renderScale) {
@@ -333,7 +333,7 @@ static void renderOverviewSurfaces(PHLMONITOR monitor, const std::vector<PHLLS>&
 			lsAlpha->setValueAndWarp(previousAlpha * std::clamp(alpha, 0.F, 1.F));
 		}
 
-        g_pHyprRenderer->renderLayer(g_pHyprRenderer->context(), LAYER, monitor, now);
+        ScrollOverview::Compat::renderLayer(*g_pHyprRenderer, g_pHyprRenderer->context(), LAYER, monitor, now);
 
         if (MODULATEALPHA && lsAlpha->value())
 			lsAlpha->setValueAndWarp(previousAlpha);
@@ -363,10 +363,10 @@ void CScrollOverview::renderGlobalWallpaper(Render::CRenderContext& ctx, PHLMONI
     if (!monitor)
         return;
 
-    g_pHyprRenderer->renderBackground(ctx, monitor);
+    ScrollOverview::Compat::renderBackground(*g_pHyprRenderer, ctx, monitor);
 
     for (auto const& ls : detectWallpaperSurfaces(monitor)) {
-        g_pHyprRenderer->renderLayer(ctx, ls, monitor, now);
+        ScrollOverview::Compat::renderLayer(*g_pHyprRenderer, ctx, ls, monitor, now);
     }
 }
 
@@ -1464,7 +1464,7 @@ void CScrollOverview::render() {
             if (!Desktop::View::validMapped(ls.lock()))
                 continue;
 
-            g_pHyprRenderer->renderLayer(g_pHyprRenderer->context(), ls.lock(), MONITOR, NOW);
+            ScrollOverview::Compat::renderLayer(*g_pHyprRenderer, g_pHyprRenderer->context(), ls.lock(), MONITOR, NOW);
         }
     }
 

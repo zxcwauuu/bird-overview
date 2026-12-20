@@ -26,6 +26,7 @@ using namespace Hyprutils::String;
 #include "Config.hpp"
 #include "FloorManager.hpp"
 #include "HookManager.hpp"
+#include "HyprlandCompat.hpp"
 #include "PluginVersion.hpp"
 #include "scrollOverview.hpp"
 #include "OverviewGesture.hpp"
@@ -468,22 +469,6 @@ static void disableNativeDragHook() {
     ScrollOverview::Hooks::manager().disableGroup(ScrollOverview::Hooks::EHookGroup::NativeDrag);
 }
 
-static void* findOptionalFn(const std::string& name, const std::string_view demangledNeedle) {
-    try {
-        const auto FNS = HyprlandAPI::findFunctionsByName(SCROLLOVERVIEW_HANDLE, name);
-        std::vector<SFunctionMatch> matches;
-        matches.reserve(FNS.size());
-        for (const auto& fn : FNS) {
-            if (fn.demangled.find(demangledNeedle) != std::string::npos)
-                matches.emplace_back(fn);
-        }
-
-        return matches.size() == 1 ? matches.front().address : nullptr;
-    } catch (...) {
-        return nullptr;
-    }
-}
-
 static void reconcileNativeDragHook() {
     auto&      hookMgr   = ScrollOverview::Hooks::manager();
     const bool REQUESTED = !g_unloading && hookMgr.isGroupActive(ScrollOverview::Hooks::EHookGroup::OverviewActive) && !scrollOverviews().empty() &&
@@ -499,7 +484,7 @@ static void reconcileNativeDragHook() {
 
     try {
         if (!hookMgr.hasHook("moveMouse") && !g_scrollMoveMouseHookUnavailable) {
-            const auto ADDRESS = findOptionalFn("moveMouse", "CLayoutManager::moveMouse(");
+            const auto ADDRESS = ScrollOverview::Compat::findOptionalFn("moveMouse", "CLayoutManager::moveMouse(");
             if (ADDRESS)
                 g_pScrollMoveMouseHook =
                     hookMgr.registerFunctionHook("moveMouse", ScrollOverview::Hooks::EHookGroup::NativeDrag, ADDRESS, rc<void*>(hkMoveMouse), false);
@@ -519,41 +504,6 @@ static void reconcileNativeDragHook() {
     }
 
     warnNativeDragUnavailable();
-}
-
-// Helper function to find a function by name and ensure it contains one of the requested substrings in its demangled name (to disambiguate overloads).
-void* findFnOrThrow(const std::string& name, std::initializer_list<std::string_view> demangledNeedles) {
-    auto fns = HyprlandAPI::findFunctionsByName(SCROLLOVERVIEW_HANDLE, name);
-    if (fns.empty()) {
-        failNotif(std::format("no fns for hook {}", name));
-        throw std::runtime_error(std::format("[scrolloverview] No fns for hook {}", name));
-    }
-
-    if (demangledNeedles.size() == 0 || (demangledNeedles.size() == 1 && demangledNeedles.begin()->empty()))
-        return fns[0].address;
-
-    std::vector<SFunctionMatch> matches;
-    matches.reserve(fns.size());
-    for (const auto& fn : fns) {
-        for (const auto& needle : demangledNeedles) {
-            if (needle.empty() || fn.demangled.find(needle) != std::string::npos) {
-                matches.push_back(fn);
-                break;
-            }
-        }
-    }
-
-    if (matches.empty()) {
-        failNotif(std::format("no matching overload for hook {}", name));
-        throw std::runtime_error(std::format("[scrolloverview] No matching overload for hook {}", name));
-    }
-
-    if (matches.size() > 1) {
-        failNotif(std::format("ambiguous overload for hook {} ({} matches)", name, matches.size()));
-        throw std::runtime_error(std::format("[scrolloverview] Ambiguous overload for hook {}", name));
-    }
-
-    return matches[0].address;
 }
 
 // shared core: register / unregister the overview trackpad gesture. used by both the hyprlang
@@ -697,42 +647,42 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pScrollRenderWorkspaceHook = hookMgr.registerFunctionHook(
         "renderWorkspace", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         // Hook the monitor/geometry overload, not the workspace/scene-mode overload.
-        findFnOrThrow("renderWorkspace", {"Render::IHyprRenderer::renderWorkspace(Render::CRenderContext&, Hyprutils::Memory::CSharedPointer<Monitor::CMonitor>,"}),
+        ScrollOverview::Compat::findFnOrThrow("renderWorkspace", {"Render::IHyprRenderer::renderWorkspace(Render::CRenderContext&, Hyprutils::Memory::CSharedPointer<Monitor::CMonitor>,"}),
         rc<void*>(hkRenderWorkspace), false);
 
     g_pScrollScheduleFrameHook = hookMgr.registerFunctionHook(
         "scheduleFrame", ScrollOverview::Hooks::EHookGroup::OverviewActive,
-        findFnOrThrow("_ZN7Monitor8CMonitor13scheduleFrameEN10Aquamarine7IOutput19scheduleFrameReasonE", {""}),
+        ScrollOverview::Compat::findFnOrThrow("scheduleFrame", {"Monitor::CMonitor::scheduleFrame("}),
         rc<void*>(hkScheduleFrame), false);
 
     g_pScrollDamageSurfaceHook = hookMgr.registerFunctionHook(
         "damageSurface", ScrollOverview::Hooks::EHookGroup::OverviewActive,
-        findFnOrThrow("damageSurface", {"CHyprRenderer::damageSurface(", "IHyprRenderer::damageSurface("}),
+        ScrollOverview::Compat::findFnOrThrow("damageSurface", {"CHyprRenderer::damageSurface(", "IHyprRenderer::damageSurface("}),
         rc<void*>(hkDamageSurface), false);
 
     g_pScrollSendFrameEventsHook = hookMgr.registerFunctionHook(
         "sendFrameEventsToWorkspace", ScrollOverview::Hooks::EHookGroup::OverviewActive,
-        findFnOrThrow("sendFrameEventsToWorkspace", {"CHyprRenderer::sendFrameEventsToWorkspace(", "IHyprRenderer::sendFrameEventsToWorkspace("}),
+        ScrollOverview::Compat::findFnOrThrow("sendFrameEventsToWorkspace", {"CHyprRenderer::sendFrameEventsToWorkspace(", "IHyprRenderer::sendFrameEventsToWorkspace("}),
         rc<void*>(hkSendFrameEventsToWorkspace), false);
 
     g_pScrollSurfaceFrameHook = hookMgr.registerFunctionHook(
         "surfaceFrame", ScrollOverview::Hooks::EHookGroup::OverviewActive,
-        findFnOrThrow("_ZN18CWLSurfaceResource5frameERKNSt6chrono10time_pointINS0_3_V212steady_clockENS0_8durationIlSt5ratioILl1ELl1000000000EEEEEE", {""}),
+        ScrollOverview::Compat::findFnOrThrow("frame", {"CWLSurfaceResource::frame("}),
         rc<void*>(hkSurfaceFrame), false);
 
     g_pScrollAddDamageHookB = hookMgr.registerFunctionHook(
         "addDamageB", ScrollOverview::Hooks::EHookGroup::OverviewActive,
-        findFnOrThrow("addDamageEPK15pixman_region32", {"CMonitor::addDamage"}),
+        ScrollOverview::Compat::findFnOrThrow("addDamage", {"Monitor::CMonitor::addDamage(pixman_region32 const*)", "CMonitor::addDamage(pixman_region32 const*)"}),
         rc<void*>(hkAddDamageB), false);
 
     g_pScrollAddDamageHookA = hookMgr.registerFunctionHook(
         "addDamageA", ScrollOverview::Hooks::EHookGroup::OverviewActive,
-        findFnOrThrow("_ZN7Monitor8CMonitor9addDamageERKN9Hyprutils4Math4CBoxE", {""}),
+        ScrollOverview::Compat::findFnOrThrow("addDamage", {"Monitor::CMonitor::addDamage(Hyprutils::Math::CBox const&)", "CMonitor::addDamage(Hyprutils::Math::CBox const&)"}),
         rc<void*>(hkAddDamageA), false);
 
     // Keep this hook until plugin unload: finishing the last overview disables the
     // rendering hooks inside hkChangeWorkspace, which still needs its original function.
-    void* changeWorkspaceAddr = findFnOrThrow("changeWorkspace", {"Config::Actions::changeWorkspace(Hyprutils::Memory::CSharedPointer<Workspace::CHLWorkspace>)"});
+    void* changeWorkspaceAddr = ScrollOverview::Compat::findFnOrThrow("changeWorkspace", {"Config::Actions::changeWorkspace(Hyprutils::Memory::CSharedPointer<Workspace::CHLWorkspace>)"});
     try {
         g_pScrollChangeWorkspaceHook = hookMgr.registerFunctionHook(
             "changeWorkspace", ScrollOverview::Hooks::EHookGroup::Persistent, changeWorkspaceAddr, rc<void*>(hkChangeWorkspace), true);

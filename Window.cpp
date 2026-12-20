@@ -3,8 +3,6 @@
 #include <cmath>
 #include <optional>
 #include <utility>
-#define private public
-#define protected public
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/Compositor.hpp>
@@ -35,10 +33,9 @@
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/render/decorations/CHyprBorderDecoration.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
-#undef protected
-#undef private
 #include "Config.hpp"
 #include "HookManager.hpp"
+#include "HyprlandCompat.hpp"
 #include "OverviewPassElement.hpp"
 #include "OverviewRender.hpp"
 
@@ -168,19 +165,6 @@ struct SOverviewWindowMetrics {
     bool  borderIncludesHyprbar   = false;
 };
 
-// SurfacePassElement only scales subsurface textures while the window size is
-// marked as animated. Overview temporarily changes the current window size
-// without starting a real animation, so expose that single bit for the duration
-// of the synchronous overview render and restore it immediately afterwards.
-struct COverviewAnimatedVariableAccess : Hyprutils::Animation::CBaseAnimatedVariable {
-    static void setBeingAnimated(Hyprutils::Animation::CBaseAnimatedVariable* variable, bool animated) {
-        if (!variable)
-            return;
-
-        rc<COverviewAnimatedVariableAccess*>(variable)->m_bIsBeingAnimated = animated;
-    }
-};
-
 static PHLWINDOW getOverviewWindowToShow(const PHLWINDOW& window) {
     if (!window)
         return nullptr;
@@ -219,59 +203,43 @@ static float getOverviewWindowTargetOpacity(const PHLWINDOW& window) {
 }
 
 struct SOverviewPseudoFocusState {
-    PHLWINDOW                     window;
-    SP<Desktop::CFocusState>       focusState;
-    PHLWINDOWREF                  previousFocusWindow;
-    WP<CWLSurfaceResource>         previousFocusSurface;
-    CHyprBorderDecoration*         borderDecoration = nullptr;
-    CHyprDropShadowDecoration*     shadowDecoration = nullptr;
-    CHyprInnerGlowDecoration*      glowDecoration = nullptr;
-    Config::CGradientValueData     previousBorderColor;
-    Config::CGradientValueData     previousBorderColorPrevious;
-    Config::CGradientValueData     previousShadowColor;
-    Config::CGradientValueData     previousShadowColorPrevious;
-    Config::CGradientValueData     previousGlowColor;
-    Config::CGradientValueData     previousGlowColorPrevious;
-    float                          previousOpacity = 1.F;
-    float                          previousDim     = 0.F;
-    bool                           active          = false;
-
-    static void setGradientState(CAnimatedDecorationGradient& gradient, const Config::CGradientValueData& value) {
-        gradient.m_current  = value;
-        gradient.m_previous = value;
-    }
+    PHLWINDOW                               window;
+    SP<Desktop::CFocusState>                focusState;
+    ScrollOverview::Compat::SFocusSnapshot  previousFocus;
+    CAnimatedDecorationGradient*            borderGradient = nullptr;
+    CAnimatedDecorationGradient*            shadowGradient = nullptr;
+    CAnimatedDecorationGradient*            glowGradient   = nullptr;
+    ScrollOverview::Compat::SGradientSnapshot previousBorderGradient;
+    ScrollOverview::Compat::SGradientSnapshot previousShadowGradient;
+    ScrollOverview::Compat::SGradientSnapshot previousGlowGradient;
+    float                                   previousOpacity = 1.F;
+    float                                   previousDim     = 0.F;
+    bool                                    active          = false;
 
     SOverviewPseudoFocusState(const PHLWINDOW& window_, const PHLWINDOW& pseudoFocusWindow) : window(window_) {
         if (!window || !pseudoFocusWindow)
             return;
 
-        active               = true;
-        focusState           = Desktop::focusState();
-        previousFocusWindow  = focusState->m_focusWindow;
-        previousFocusSurface = focusState->m_focusSurface;
-        previousOpacity      = window->presentation().alpha(Desktop::View::WINDOW_ALPHA_ACTIVE)->value();
-        previousDim          = window->presentation().dimPercent();
+        active          = true;
+        focusState      = Desktop::focusState();
+        previousFocus   = ScrollOverview::Compat::saveFocusSilent(*focusState);
+        previousOpacity = window->presentation().alpha(Desktop::View::WINDOW_ALPHA_ACTIVE)->value();
+        previousDim     = window->presentation().dimPercent();
 
-        borderDecoration = dc<CHyprBorderDecoration*>(window->presentation().decoration(DECORATION_BORDER).get());
-        shadowDecoration = dc<CHyprDropShadowDecoration*>(window->presentation().decoration(DECORATION_SHADOW).get());
-        glowDecoration   = dc<CHyprInnerGlowDecoration*>(window->presentation().decoration(DECORATION_INNER_GLOW).get());
+        borderGradient = ScrollOverview::Compat::decorationGradient(dc<CHyprBorderDecoration*>(window->presentation().decoration(DECORATION_BORDER).get()));
+        shadowGradient = ScrollOverview::Compat::decorationGradient(dc<CHyprDropShadowDecoration*>(window->presentation().decoration(DECORATION_SHADOW).get()));
+        glowGradient   = ScrollOverview::Compat::decorationGradient(dc<CHyprInnerGlowDecoration*>(window->presentation().decoration(DECORATION_INNER_GLOW).get()));
 
-        if (borderDecoration) {
-            previousBorderColor         = borderDecoration->m_gradient.m_current;
-            previousBorderColorPrevious = borderDecoration->m_gradient.m_previous;
-        }
-        if (shadowDecoration) {
-            previousShadowColor         = shadowDecoration->m_gradient.m_current;
-            previousShadowColorPrevious = shadowDecoration->m_gradient.m_previous;
-        }
-        if (glowDecoration) {
-            previousGlowColor         = glowDecoration->m_gradient.m_current;
-            previousGlowColorPrevious = glowDecoration->m_gradient.m_previous;
-        }
+        if (borderGradient)
+            previousBorderGradient = ScrollOverview::Compat::saveGradientColors(*borderGradient);
+        if (shadowGradient)
+            previousShadowGradient = ScrollOverview::Compat::saveGradientColors(*shadowGradient);
+        if (glowGradient)
+            previousGlowGradient = ScrollOverview::Compat::saveGradientColors(*glowGradient);
 
-        focusState->m_focusWindow = pseudoFocusWindow;
-        if (pseudoFocusWindow->wlSurface() && pseudoFocusWindow->wlSurface()->resource())
-            focusState->m_focusSurface = pseudoFocusWindow->wlSurface()->resource();
+        const WP<CWLSurfaceResource> pseudoSurface =
+            pseudoFocusWindow->wlSurface() && pseudoFocusWindow->wlSurface()->resource() ? WP<CWLSurfaceResource>{pseudoFocusWindow->wlSurface()->resource()} : previousFocus.surface;
+        ScrollOverview::Compat::setFocusSilent(*focusState, pseudoFocusWindow, pseudoSurface);
 
         const bool ISACTIVE    = window == pseudoFocusWindow;
         const bool GROUPLOCKED = (window->grouping().group() && window->grouping().group()->locked()) || Desktop::windowState()->groupsLocked();
@@ -293,12 +261,12 @@ struct SOverviewPseudoFocusState {
             ScrollOverview::Config::getValue<Config::CGradientValueData>("decoration:glow:color_inactive") : GLOWACTIVE;
         const Config::CGradientValueData TRANSPARENT{CHyprColor{0, 0, 0, 0}};
 
-        if (borderDecoration)
-            setGradientState(borderDecoration->m_gradient, BORDER);
-        if (shadowDecoration)
-            setGradientState(shadowDecoration->m_gradient, window->backend().traits().overrideRedirect || window->backend().traits().suggestsNoBorder ? TRANSPARENT : (ISACTIVE ? SHADOWACTIVE : SHADOWINACTIVE));
-        if (glowDecoration)
-            setGradientState(glowDecoration->m_gradient, window->backend().traits().overrideRedirect || window->backend().traits().suggestsNoBorder ? TRANSPARENT : (ISACTIVE ? GLOWACTIVE : GLOWINACTIVE));
+        if (borderGradient)
+            ScrollOverview::Compat::setGradientColors(*borderGradient, BORDER);
+        if (shadowGradient)
+            ScrollOverview::Compat::setGradientColors(*shadowGradient, window->backend().traits().overrideRedirect || window->backend().traits().suggestsNoBorder ? TRANSPARENT : (ISACTIVE ? SHADOWACTIVE : SHADOWINACTIVE));
+        if (glowGradient)
+            ScrollOverview::Compat::setGradientColors(*glowGradient, window->backend().traits().overrideRedirect || window->backend().traits().suggestsNoBorder ? TRANSPARENT : (ISACTIVE ? GLOWACTIVE : GLOWINACTIVE));
 
         window->presentation().alpha(Desktop::View::WINDOW_ALPHA_ACTIVE)->value() = getOverviewWindowTargetOpacity(window);
 
@@ -308,29 +276,22 @@ struct SOverviewPseudoFocusState {
                  ScrollOverview::Config::getValue<float>("decoration:dim_strength");
         if (ISMODALSHADOWED && ScrollOverview::Config::getValue<bool>("decoration:dim_modal"))
             dim += (1.F - dim) / 2.F;
-        window->presentation().m_dimPercent->value() = dim;
+        ScrollOverview::Compat::dimPercentValue(window->presentation()) = dim;
     }
 
     ~SOverviewPseudoFocusState() {
         if (!active)
             return;
 
-        if (borderDecoration) {
-            borderDecoration->m_gradient.m_current  = previousBorderColor;
-            borderDecoration->m_gradient.m_previous = previousBorderColorPrevious;
-        }
-        if (shadowDecoration) {
-            shadowDecoration->m_gradient.m_current  = previousShadowColor;
-            shadowDecoration->m_gradient.m_previous = previousShadowColorPrevious;
-        }
-        if (glowDecoration) {
-            glowDecoration->m_gradient.m_current  = previousGlowColor;
-            glowDecoration->m_gradient.m_previous = previousGlowColorPrevious;
-        }
+        if (borderGradient)
+            ScrollOverview::Compat::restoreGradientColors(*borderGradient, previousBorderGradient);
+        if (shadowGradient)
+            ScrollOverview::Compat::restoreGradientColors(*shadowGradient, previousShadowGradient);
+        if (glowGradient)
+            ScrollOverview::Compat::restoreGradientColors(*glowGradient, previousGlowGradient);
         window->presentation().alpha(Desktop::View::WINDOW_ALPHA_ACTIVE)->value() = previousOpacity;
-        window->presentation().m_dimPercent->value() = previousDim;
-        focusState->m_focusWindow  = previousFocusWindow;
-        focusState->m_focusSurface = previousFocusSurface;
+        ScrollOverview::Compat::dimPercentValue(window->presentation())           = previousDim;
+        ScrollOverview::Compat::restoreFocusSilent(*focusState, previousFocus);
     }
 };
 
@@ -348,20 +309,14 @@ static void roundStandaloneWindowPassElements(const PHLWINDOW& window, PHLMONITO
     if (rounding <= 0)
         return;
 
-    auto& passElements = Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).m_passElements;
-    for (size_t i = firstElement; i < passElements.size(); ++i) {
-        const auto& passElement = passElements[i];
-        if (!passElement.element)
-            continue;
+    ScrollOverview::Compat::forEachSurfacePassElement(Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()), firstElement, [&](CSurfacePassElement& surfacePassElement) {
+        if (surfacePassElement.m_data.pWindow != window || surfacePassElement.m_data.popup)
+            return;
 
-        auto* surfacePassElement = dc<CSurfacePassElement*>(passElement.element.get());
-        if (!surfacePassElement || surfacePassElement->m_data.pWindow != window || surfacePassElement->m_data.popup)
-            continue;
-
-        surfacePassElement->m_data.dontRound     = false;
-        surfacePassElement->m_data.rounding      = rounding;
-        surfacePassElement->m_data.roundingPower = roundingPower;
-    }
+        surfacePassElement.m_data.dontRound     = false;
+        surfacePassElement.m_data.rounding      = rounding;
+        surfacePassElement.m_data.roundingPower = roundingPower;
+    });
 }
 
 static bool isOverviewHyprbarDecoration(IHyprWindowDecoration* decoration) {
@@ -409,18 +364,12 @@ static void blockOverviewWindowBlurOptimization(const PHLWINDOW& window, size_t 
     if (!window)
         return;
 
-    auto& passElements = Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).m_passElements;
-    for (size_t i = firstElement; i < passElements.size(); ++i) {
-        const auto& passElement = passElements[i];
-        if (!passElement.element)
-            continue;
+    ScrollOverview::Compat::forEachSurfacePassElement(Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()), firstElement, [&](CSurfacePassElement& surfacePassElement) {
+        if (surfacePassElement.m_data.pWindow != window)
+            return;
 
-        auto* surfacePassElement = dc<CSurfacePassElement*>(passElement.element.get());
-        if (!surfacePassElement || surfacePassElement->m_data.pWindow != window)
-            continue;
-
-        surfacePassElement->m_data.blockBlurOptimization = true;
-    }
+        surfacePassElement.m_data.blockBlurOptimization = true;
+    });
 }
 
 static void scaleOverviewChildSurfaceGeometry(const PHLWINDOW& window, const Vector2D& targetPosition, const Vector2D& targetSize,
@@ -433,63 +382,43 @@ static void scaleOverviewChildSurfaceGeometry(const PHLWINDOW& window, const Vec
         return;
 
     const Vector2D SURFACESCALE = targetSize / REPORTEDSIZE;
-    auto&          passElements = Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).m_passElements;
+    ScrollOverview::Compat::forEachSurfacePassElement(Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()), firstElement, [&](CSurfacePassElement& surfacePassElement) {
+        if (surfacePassElement.m_data.pWindow != window || surfacePassElement.m_data.mainSurface)
+            return;
 
-    for (size_t i = firstElement; i < passElements.size(); ++i) {
-        const auto& passElement = passElements[i];
-        if (!passElement.element)
-            continue;
-
-        auto* surfacePassElement = dc<CSurfacePassElement*>(passElement.element.get());
-        if (!surfacePassElement || surfacePassElement->m_data.pWindow != window || surfacePassElement->m_data.mainSurface)
-            continue;
-
-        if (surfacePassElement->m_data.popup) {
+        if (surfacePassElement.m_data.popup) {
             // Popup positions are relative to the unscaled top-level window,
             // while `pos` already contains the overview window position.
             // Scale that relative part, including the popup's own subsurface
             // offset, around the overview window origin.
-            surfacePassElement->m_data.pos = targetPosition + (surfacePassElement->m_data.pos - targetPosition) * SURFACESCALE;
-            surfacePassElement->m_data.localPos *= SURFACESCALE;
+            surfacePassElement.m_data.pos = targetPosition + (surfacePassElement.m_data.pos - targetPosition) * SURFACESCALE;
+            surfacePassElement.m_data.localPos *= SURFACESCALE;
 
             // Hyprland deliberately disables squishing for popups, which also
             // disables its resize scaling. Re-enable it for this pass element,
             // but expand the clamp dimensions to the complete scaled surface
             // so the popup remains allowed to extend beyond the main window.
             const auto SURFACESIZE =
-                surfacePassElement->m_data.surface->m_current.size.clamp({2.F, 2.F}, {INFINITY, INFINITY}) * SURFACESCALE;
-            surfacePassElement->m_data.w                = std::max(1.0, surfacePassElement->m_data.localPos.x + SURFACESIZE.x + 1.0);
-            surfacePassElement->m_data.h                = std::max(1.0, surfacePassElement->m_data.localPos.y + SURFACESIZE.y + 1.0);
-            surfacePassElement->m_data.squishOversized = true;
-            continue;
+                surfacePassElement.m_data.surface->m_current.size.clamp({2.F, 2.F}, {INFINITY, INFINITY}) * SURFACESCALE;
+            surfacePassElement.m_data.w               = std::max(1.0, surfacePassElement.m_data.localPos.x + SURFACESIZE.x + 1.0);
+            surfacePassElement.m_data.h               = std::max(1.0, surfacePassElement.m_data.localPos.y + SURFACESIZE.y + 1.0);
+            surfacePassElement.m_data.squishOversized = true;
+            return;
         }
 
         // Hyprland scales a regular subsurface texture during a resize, but
         // its cumulative position remains in the client's reported coordinate
         // space. Apply the same scale to the position so embedded dmabuf
         // surfaces (OBS preview, OrcaSlicer viewport, etc.) stay attached.
-        surfacePassElement->m_data.localPos *= SURFACESCALE;
-    }
+        surfacePassElement.m_data.localPos *= SURFACESCALE;
+    });
 }
 
 static void raiseWindowPopups(const PHLWINDOW& window, size_t firstElement) {
-    if (!window)
-        return;
-
-    auto& passElements = Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).m_passElements;
-    if (firstElement >= passElements.size())
-        return;
-
     // renderWindow queues popups after the main surface, but overview adds its
     // own decorations and border afterwards. Keep every non-popup element in
     // its original order and move only this window's popup surfaces on top.
-    std::stable_partition(passElements.begin() + firstElement, passElements.end(), [&window](const auto& passElement) {
-        if (!passElement.element)
-            return true;
-
-        const auto* surfacePassElement = dc<const CSurfacePassElement*>(passElement.element.get());
-        return !surfacePassElement || surfacePassElement->m_data.pWindow != window || !surfacePassElement->m_data.popup;
-    });
+    ScrollOverview::Compat::raiseWindowPopupsInPass(Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()), firstElement, window);
 }
 
 static SOverviewWindowMetrics getOverviewWindowMetrics(PHLMONITOR monitor, const PHLWINDOW& window, float renderScale) {
@@ -609,7 +538,7 @@ static void renderOverviewWindowShadow(PHLMONITOR monitor, const PHLWINDOW& wind
     auto* const SHADOWDECO = dc<CHyprDropShadowDecoration*>(window->presentation().decoration(DECORATION_SHADOW).get());
     if (!SHADOWDECO)
         return;
-    const auto  shadowState = SHADOWDECO->m_gradient.renderState();
+    const auto  shadowState = ScrollOverview::Compat::decorationGradient(SHADOWDECO)->renderState();
     const auto& shadowColor = shadowState.current;
     if (std::ranges::none_of(shadowColor.m_colors, [](const CHyprColor& color) { return color.a > 0.F; }))
         return;
@@ -639,7 +568,7 @@ static void renderOverviewWindowBorder(PHLMONITOR monitor, const PHLWINDOW& wind
     if (!BORDERDECO)
         return;
 
-    const auto GRADIENT = BORDERDECO->m_gradient.renderState();
+    const auto GRADIENT = ScrollOverview::Compat::decorationGradient(BORDERDECO)->renderState();
     auto       grad     = GRADIENT.current;
 
     const CBox borderBox = getOverviewBorderBox(windowBox, metrics);
@@ -866,9 +795,10 @@ static void renderOverviewGroupTabs(PHLMONITOR monitor, const PHLWINDOW& window,
     if (window->m_workspace && !(window->m_state & Desktop::View::WINDOW_STATE_PINNED))
         assignedBox.translate(-window->m_workspace->m_renderOffset->value());
 
-    const auto PREVASSIGNEDBOX = GROUPBAR->m_assignedBox;
-    GROUPBAR->m_assignedBox    = assignedBox;
-    auto restoreAssignedBox    = Hyprutils::Utils::CScopeGuard([GROUPBAR, PREVASSIGNEDBOX] { GROUPBAR->m_assignedBox = PREVASSIGNEDBOX; });
+    auto&      assignedBoxRef  = ScrollOverview::Compat::groupBarAssignedBox(*GROUPBAR);
+    const auto PREVASSIGNEDBOX = assignedBoxRef;
+    assignedBoxRef             = assignedBox;
+    auto restoreAssignedBox    = Hyprutils::Utils::CScopeGuard([GROUPBAR, PREVASSIGNEDBOX] { ScrollOverview::Compat::groupBarAssignedBox(*GROUPBAR) = PREVASSIGNEDBOX; });
 
     Render::SRenderModifData modif;
     modif.modifs.emplace_back(Render::SRenderModifData::RMOD_TYPE_SCALE, metrics.renderScale);
@@ -927,7 +857,7 @@ static bool renderOverviewCustomDecorations(PHLMONITOR monitor, const PHLWINDOW&
 void initDecorationRenderer() {
     auto&      hookMgr = ScrollOverview::Hooks::manager();
     const auto install = [&hookMgr](CFunctionHook*& hook, const char* name, const char* signature, void* replacement) {
-        hook = hookMgr.registerFunctionHook(name, ScrollOverview::Hooks::EHookGroup::Persistent, findFnOrThrow(name, {signature}), replacement, true);
+        hook = hookMgr.registerFunctionHook(name, ScrollOverview::Hooks::EHookGroup::Persistent, ScrollOverview::Compat::findFnOrThrow(name, {signature}), replacement, true);
     };
     install(rectHook, "renderRect", "Render::GL::CHyprOpenGLImpl::renderRect(", reinterpret_cast<void*>(renderDecorationRect));
     install(textureHook, "renderTexture", "Render::GL::CHyprOpenGLImpl::renderTexture(", reinterpret_cast<void*>(renderDecorationTexture));
@@ -1028,7 +958,7 @@ void renderOverviewWindow(const SRenderParams& params) {
     params.window->positionAnimation()->value() = params.monitor->m_position + params.windowBox.pos() / params.monitor->m_scale - params.window->presentation().floatingOffset();
     params.window->sizeAnimation()->value()     = params.windowBox.size() / params.monitor->m_scale;
     params.window->presentation().setAnimatingIn(true);
-    COverviewAnimatedVariableAccess::setBeingAnimated(params.window->sizeAnimation().get(), true);
+    ScrollOverview::Compat::setAnimatedVariableRunning(params.window->sizeAnimation().get(), true);
     if (OVERRIDEWORKSPACEOFFSET)
         WORKSPACE->m_renderOffset->value() = {};
 
@@ -1036,15 +966,15 @@ void renderOverviewWindow(const SRenderParams& params) {
         params.window->positionAnimation()->value() = previousWindowPos;
         params.window->sizeAnimation()->value()     = previousWindowSize;
         params.window->presentation().setAnimatingIn(previousAnimatingIn);
-        COverviewAnimatedVariableAccess::setBeingAnimated(params.window->sizeAnimation().get(), previousSizeAnimating);
+        ScrollOverview::Compat::setAnimatedVariableRunning(params.window->sizeAnimation().get(), previousSizeAnimating);
         if (OVERRIDEWORKSPACEOFFSET && WORKSPACE)
             WORKSPACE->m_renderOffset->value() = previousWorkspaceOffset;
     });
 
-    const size_t firstWindowPassElement = Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).m_passElements.size();
+    const size_t firstWindowPassElement = ScrollOverview::Compat::renderPassElementCount(Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()));
     const bool   usePrecomputedBlur     = shouldUsePrecomputedBlur(params.window, params.monitor, params.workspaceBox, &params.windowBox, params.dragged);
     // Keep the workspace presentation so floating offsets, alpha and blur match the window.
-    g_pHyprRenderer->renderWindow(g_pHyprRenderer->context(), params.window, params.monitor, params.window->presentation().renderPresentation(dynamicPointerCast<Workspace::CWorkspacePresentable>(WORKSPACE)), params.now, false, Render::RENDER_PASS_ALL, false, false);
+    ScrollOverview::Compat::renderWindow(*g_pHyprRenderer, g_pHyprRenderer->context(), params.window, params.monitor, params.window->presentation().renderPresentation(dynamicPointerCast<Workspace::CWorkspacePresentable>(WORKSPACE)), params.now, false, Render::RENDER_PASS_ALL, false, false);
     if (backdropScope) {
         // The normal surface pass adds its own backdrop markers. Here that would
         // capture the bar and shadow again, contaminating blur along their edges.

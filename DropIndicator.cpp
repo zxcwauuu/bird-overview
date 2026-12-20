@@ -4,14 +4,14 @@
 #include <cmath>
 #include <sstream>
 
-#define private public
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/layout/algorithm/Algorithm.hpp>
 #include <hyprland/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/pass/RectPassElement.hpp>
-#undef private
+
+#include "HyprlandCompat.hpp"
 
 namespace {
 
@@ -38,15 +38,15 @@ static Layout::Tiled::CScrollingAlgorithm* scrollingAlgorithmForWorkspace(const 
     if (!workspace || !workspace->space() || !workspace->space()->algorithm())
         return nullptr;
 
-    return dc<Layout::Tiled::CScrollingAlgorithm*>(workspace->space()->algorithm()->m_tiled.get());
+    return dc<Layout::Tiled::CScrollingAlgorithm*>(workspace->space()->algorithm()->tiledAlgo().get());
 }
 
 static bool scrollingPrimaryHorizontal(const PHLWORKSPACE& workspace) {
-    const auto ALGO = scrollingAlgorithmForWorkspace(workspace);
-    if (!ALGO || !ALGO->m_scrollingData || !ALGO->m_scrollingData->controller)
+    const auto DATA = ScrollOverview::Compat::scrollingData(scrollingAlgorithmForWorkspace(workspace));
+    if (!DATA || !DATA->controller)
         return true;
 
-    return ALGO->m_scrollingData->controller->isPrimaryHorizontal();
+    return DATA->controller->isPrimaryHorizontal();
 }
 
 static CBox scrollingIndicatorBox(const CDropIndicator::SRenderParams& params) {

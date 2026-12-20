@@ -350,7 +350,7 @@ void CScrollOverview::restoreForcedWindowVisibility() {
 
     for (const auto& group : groupsToRefresh) {
         if (group)
-            group->updateWindowVisibility();
+            ScrollOverview::Compat::updateGroupWindowVisibility(group.get());
     }
 
     forcedWindowVisibility.clear();

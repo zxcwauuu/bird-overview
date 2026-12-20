@@ -667,7 +667,8 @@ bool CScrollOverview::moveScrollingColumnSelection(bool next) {
         return false;
 
     const auto ALGO = overviewScrollingAlgorithmForWorkspace(WORKSPACEIMAGE->pWorkspace);
-    if (!ALGO || !ALGO->m_scrollingData || ALGO->m_scrollingData->columns.empty())
+    const auto DATA = ScrollOverview::Compat::scrollingData(ALGO);
+    if (!DATA || DATA->columns.empty())
         return false;
 
     if (!closeOnWindow || closeOnWindow->m_workspace != WORKSPACEIMAGE->pWorkspace || !shouldShowOverviewWindow(closeOnWindow.lock()) || closeOnWindow->isFloating())
@@ -698,12 +699,12 @@ bool CScrollOverview::moveScrollingColumnSelection(bool next) {
     };
 
     std::vector<SP<Layout::Tiled::SColumnData>> columns;
-    for (const auto& column : ALGO->m_scrollingData->columns) {
+    for (const auto& column : DATA->columns) {
         if (firstWindowInColumn(column))
             columns.emplace_back(column);
     }
 
-    const bool PRIMARYHORIZONTAL = ALGO->m_scrollingData->controller && ALGO->m_scrollingData->controller->isPrimaryHorizontal();
+    const bool PRIMARYHORIZONTAL = DATA->controller && DATA->controller->isPrimaryHorizontal();
     std::ranges::sort(columns, [PRIMARYHORIZONTAL](const auto& a, const auto& b) {
         const auto getColumnPosition = [PRIMARYHORIZONTAL](const auto& column) {
             if (!column || column->targetDatas.empty() || !column->targetDatas[0])
@@ -729,8 +730,8 @@ bool CScrollOverview::moveScrollingColumnSelection(bool next) {
     if (!WINDOW)
         return false;
 
-    ALGO->m_scrollingData->centerOrFitCol(TARGETCOL);
-    ALGO->m_scrollingData->recalculate();
+    DATA->centerOrFitCol(TARGETCOL);
+    DATA->recalculate();
 
     closeOnWindow = WINDOW;
     rememberSelection(WINDOW);
@@ -749,7 +750,8 @@ bool CScrollOverview::moveScrollingStackSelection(bool next) {
         return false;
 
     const auto ALGO = overviewScrollingAlgorithmForWorkspace(WORKSPACEIMAGE->pWorkspace);
-    if (!ALGO || !ALGO->m_scrollingData || ALGO->m_scrollingData->columns.empty())
+    const auto DATA = ScrollOverview::Compat::scrollingData(ALGO);
+    if (!DATA || DATA->columns.empty())
         return false;
 
     if (!closeOnWindow || closeOnWindow->m_workspace != WORKSPACEIMAGE->pWorkspace || !shouldShowOverviewWindow(closeOnWindow.lock()) || closeOnWindow->isFloating())
@@ -1118,8 +1120,8 @@ bool CScrollOverview::moveSelection(const std::string& direction) {
 
     if (!shouldMoveWorkspace) {
         const auto ALGO = overviewScrollingAlgorithmForWorkspace(WORKSPACEIMAGE->pWorkspace);
-        if (ALGO && ALGO->m_scrollingData && ALGO->m_scrollingData->controller) {
-            const bool PRIMARYHORIZONTAL = ALGO->m_scrollingData->controller->isPrimaryHorizontal();
+        if (const auto DATA = ScrollOverview::Compat::scrollingData(ALGO); DATA && DATA->controller) {
+            const bool PRIMARYHORIZONTAL = DATA->controller->isPrimaryHorizontal();
             const bool MOVINGPRIMARY     = PRIMARYHORIZONTAL ? MOVINGLEFT || MOVINGRIGHT : MOVINGUP || MOVINGDOWN;
             const bool MOVINGSTACK       = PRIMARYHORIZONTAL ? MOVINGUP || MOVINGDOWN : MOVINGLEFT || MOVINGRIGHT;
             const bool NEXT              = MOVINGRIGHT || MOVINGDOWN;
