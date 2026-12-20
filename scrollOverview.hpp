@@ -286,8 +286,10 @@ class CScrollOverview : public IOverview {
     bool                             inputFramePending = false;
     bool                             sendingOverviewFrameCallbacks = false;
     bool                             usesSubmapKeybinds = false;
-    bool                             altTabMode         = false;
-    Input::ModifierMask              altTabHoldMod      = Input::HL_MODIFIER_ALT;
+    bool                             altTabMode          = false;
+    int                              altTabHorizontalDir = 1;
+    int                              altTabFloorDir      = 1;
+    Input::ModifierMask              altTabHoldMod       = Input::HL_MODIFIER_ALT;
     bool                             submapActive = false;
     uint32_t                         submapMouseClickButton = 0;
     std::string                      submapName;

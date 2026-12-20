@@ -88,10 +88,10 @@ Controls the overview state.
 | `open [monitor\|all]` | open on the active monitor, a named monitor, or every monitor (aliases: `on`, `enable`) |
 | `close [monitor\|all]` | close every overview by default, or only the named monitor (aliases: `off`, `disable`) |
 | `select` | select the workspace under the cursor |
-| `alttab [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step forward across workspaces (with wrap-around) on subsequent presses while open |
-| `alttab_prev [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step backward across workspaces (with wrap-around) on subsequent presses while open |
-| `alttab_floor [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step downward to the next floor row (with wrap-around, when `floors:enabled` is `true`) while open |
-| `alttab_floor_prev [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step upward to the previous floor row (with wrap-around, when `floors:enabled` is `true`) while open |
+| `alttab [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step across workspaces (ping-pong, reversing at edges) on subsequent presses while open |
+| `alttab_prev [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step backward across workspaces (reversing at the first workspace) on subsequent presses while open |
+| `alttab_floor [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step across floor rows (ping-pong, reversing at top/bottom, when `floors:enabled` is `true`) while open |
+| `alttab_floor_prev [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step upward across floor rows (reversing at the top floor, when `floors:enabled` is `true`) while open |
 
 For example, `toggle DP-1` targets only `DP-1`, while `toggle all` opens all missing overviews or closes them when they are all already open. A bare `toggle` targets only the active monitor, and a bare `close` closes all open overviews.
 

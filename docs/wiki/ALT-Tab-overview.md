@@ -36,16 +36,16 @@ end)
 
 | action | description |
 | --- | --- |
-| `alttab [monitor\|all]` | open hold mode on first press; step forward across workspaces (with wrap-around) while open |
-| `alttab_prev [monitor\|all]` | open hold mode on first press; step backward across workspaces (with wrap-around) while open |
-| `alttab_floor [monitor\|all]` | open hold mode on first press; step downward across floors (with wrap-around) while open |
-| `alttab_floor_prev [monitor\|all]` | open hold mode on first press; step upward across floors (with wrap-around) while open |
+| `alttab [monitor\|all]` | open hold mode on first press; step across workspaces (ping-pong, reversing at edges) while open |
+| `alttab_prev [monitor\|all]` | open hold mode on first press; step backward across workspaces (reversing at the first workspace) while open |
+| `alttab_floor [monitor\|all]` | open hold mode on first press; step across floors (ping-pong, reversing at top/bottom) while open |
+| `alttab_floor_prev [monitor\|all]` | open hold mode on first press; step upward across floors (reversing at the top floor) while open |
 
 ### How it works
 
 - **First press:** any `alttab*` action opens the overview on the current workspace without jumping away, and auto-detects the currently held modifier (`Alt`, `Super`, or `Ctrl`). You can bind hold mode to `ALT + TAB`, `SUPER + TAB`, or `CTRL + TAB` and it will commit when that modifier is released.
-- **Workspace cycling (`alttab` / `alttab_prev`):** subsequent presses while holding the modifier step forward or backward across workspaces on the current floor (or across all workspaces in 1D mode) and wrap around cleanly at the first and last workspace.
-- **Floor cycling (`alttab_floor` / `alttab_floor_prev`):** when `floors:enabled` is `true` and multiple floor rows are open, steps downward or upward across floors with clean wrap-around (selecting that floor row's anchor slot). In 1D mode (`floors:enabled = false`) or with a single floor row, floor-step actions are a no-op. Because floor stepping uses explicit actions instead of intercepting `Alt + Shift`, there is no conflict with `grp:alt_shift_toggle` layout switching, `ALT + SHIFT + TAB`, or `ALT + SHIFT + 1..0` window-move bindings.
+- **Workspace cycling (`alttab` / `alttab_prev`):** subsequent `alttab` presses while holding the modifier step across workspaces on the current floor (or across all workspaces in 1D mode) starting right and reversing direction at the first and last workspace (ping-pong). `alttab_prev` steps backward and reverses at the first workspace.
+- **Floor cycling (`alttab_floor` / `alttab_floor_prev`):** when `floors:enabled` is `true` and multiple floor rows are open, `alttab_floor` steps across floors starting downward and reversing direction at the bottom and top floors (ping-pong, selecting that floor row's anchor slot and resetting horizontal direction to right). `alttab_floor_prev` steps upward and reverses at the top floor. In 1D mode (`floors:enabled = false`) or with a single floor row, floor-step actions are a no-op. Because floor stepping uses explicit actions instead of intercepting `Alt + Shift`, there is no conflict with `grp:alt_shift_toggle` layout switching, `ALT + SHIFT + TAB`, or `ALT + SHIFT + 1..0` window-move bindings.
 - **Releasing the held modifier:** closes the overview and focuses the selected workspace/window.
 - **Keyboard layout independence:** modifier release matches both XKB keysyms and Linux evdev keycodes (`Alt`, `Super`, `Ctrl`). On European layouts, `AltGr` (`ISO_Level3_Shift`) is excluded so releasing `AltGr` is never misread as `Alt`.
 

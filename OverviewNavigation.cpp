@@ -824,7 +824,9 @@ void CScrollOverview::setAltTabMode(bool enabled) {
 
     if (altTabMode == enabled)
         return;
-    altTabMode = enabled;
+    altTabMode          = enabled;
+    altTabHorizontalDir = 1;
+    altTabFloorDir      = 1;
     if (!enabled)
         return;
 
@@ -842,28 +844,28 @@ void CScrollOverview::altTabStepHorizontal(bool forward) {
     if (images.empty() || viewportCurrentWorkspace >= images.size())
         return;
 
+    int index = sc<int>(viewportCurrentWorkspace);
+    int count = sc<int>(images.size());
+
     if (isFloorsMode()) {
         const auto& CURRENT = images[viewportCurrentWorkspace];
         if (!CURRENT || CURRENT->floorRow < 0 || sc<size_t>(CURRENT->floorRow) >= floorRows.size())
             return;
-
-        const auto&  ROW   = floorRows[CURRENT->floorRow];
-        const size_t COUNT = ROW.imageIndices.size();
-        if (COUNT <= 1)
-            return;
-
-        const size_t curCol  = sc<size_t>(std::max(0, CURRENT->floorCol));
-        const size_t nextCol = (curCol + (forward ? 1 : COUNT - 1)) % COUNT;
-        selectViewportWorkspaceIndex(ROW.imageIndices[nextCol]);
-        return;
+        index = CURRENT->floorCol;
+        count = sc<int>(floorRows[CURRENT->floorRow].imageIndices.size());
     }
 
-    const size_t COUNT = images.size();
-    if (COUNT <= 1)
+    if (count <= 1)
         return;
 
-    const size_t nextIdx = (viewportCurrentWorkspace + (forward ? 1 : COUNT - 1)) % COUNT;
-    selectViewportWorkspaceIndex(nextIdx);
+    if (!forward)
+        altTabHorizontalDir = -1;
+
+    const int next = index + altTabHorizontalDir;
+    if (next < 0 || next >= count)
+        altTabHorizontalDir = -altTabHorizontalDir;
+
+    moveViewportHorizontal(altTabHorizontalDir > 0);
 }
 
 void CScrollOverview::altTabStepFloor(bool forward) {
@@ -874,14 +876,20 @@ void CScrollOverview::altTabStepFloor(bool forward) {
     if (!CURRENT || CURRENT->floorRow < 0 || sc<size_t>(CURRENT->floorRow) >= floorRows.size())
         return;
 
-    const size_t COUNT     = floorRows.size();
-    const size_t nextRow   = (sc<size_t>(CURRENT->floorRow) + (forward ? 1 : COUNT - 1)) % COUNT;
-    const auto&  TARGETROW = floorRows[nextRow];
-    if (TARGETROW.imageIndices.empty())
+    const int index = CURRENT->floorRow;
+    const int count = sc<int>(floorRows.size());
+    if (count <= 1)
         return;
 
-    const size_t targetCol = std::min(TARGETROW.anchorCol, TARGETROW.imageIndices.size() - 1);
-    selectViewportWorkspaceIndex(TARGETROW.imageIndices[targetCol]);
+    if (!forward)
+        altTabFloorDir = -1;
+
+    const int next = index + altTabFloorDir;
+    if (next < 0 || next >= count)
+        altTabFloorDir = -altTabFloorDir;
+
+    moveViewportFloor(altTabFloorDir > 0);
+    altTabHorizontalDir = 1;
 }
 
 void CScrollOverview::moveViewportWorkspace(bool up) {

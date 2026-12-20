@@ -6,13 +6,11 @@ Fork of [yayuuu/hyprland-scroll-overview](https://github.com/yayuuu/hyprland-scr
 
 https://github.com/user-attachments/assets/ec78f47c-dd42-408b-a43a-fd71fd5d58e4
 
-*(Upstream demo of the base overview; floors, Alt+Tab hold mode, and workspace labels are additions of this fork.)*
-
 ## What's Different From Upstream
 
 - **2D Floors (`floors:enabled`)**: groups numbered workspaces into rows of `stride` workspaces (e.g., Floor 1 = `1–10`, Floor 2 = `11–20`), with 2D overview navigation, per-`(monitor, floor)` slot memory, and new dispatchers (`floor`, `movetofloor`, `workspace`, `movetoworkspace`).
 - **Smart vertical floor animations**: floor switches temporarily map `slide*` → `slidevert*` and `slidefade*` → `slidefadevert*` (preserving `%` values) without touching `fade` or already vertical animation styles.
-- **Built-in Alt+Tab hold mode**: `overview alttab`, `alttab_prev`, `alttab_floor`, and `alttab_floor_prev` open the overview, cycle with wrap-around, and commit on modifier release. Auto-detects the held modifier (`Alt`, `Super`, or `Ctrl`) and avoids `Alt+Shift` layout-switching conflicts.
+- **Built-in Alt+Tab hold mode**: `overview alttab`, `alttab_prev`, `alttab_floor`, and `alttab_floor_prev` open the overview, cycle with ping-pong edge reversal, and commit on modifier release. Auto-detects the held modifier (`Alt`, `Super`, or `Ctrl`) and avoids `Alt+Shift` layout-switching conflicts.
 - **Workspace labels & floor badges**: renders open app icons (SVG/PNG via `librsvg`/`cairo`) and names above workspaces (`workspace_labels`), plus translucent `F1`, `F2`, ... badges pinned to the left monitor edge (`floors:row_labels`).
 - **Multi-monitor & scrolling-layout polish**: empty-floor switching skips workspace IDs owned by other monitors; `Ctrl + scroll` scrolls columns in Hyprland's `scrolling` layout even while floors mode is enabled.
 
