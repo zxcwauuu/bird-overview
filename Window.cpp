@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
-#include <stdexcept>
 #include <utility>
 #define private public
 #define protected public
@@ -39,6 +38,7 @@
 #undef protected
 #undef private
 #include "Config.hpp"
+#include "HookManager.hpp"
 #include "OverviewPassElement.hpp"
 #include "OverviewRender.hpp"
 
@@ -925,10 +925,9 @@ static bool renderOverviewCustomDecorations(PHLMONITOR monitor, const PHLWINDOW&
 } // namespace
 
 void initDecorationRenderer() {
-    const auto install = [](CFunctionHook*& hook, const char* name, const char* signature, void* replacement) {
-        hook = HyprlandAPI::createFunctionHook(SCROLLOVERVIEW_HANDLE, findFnOrThrow(name, {signature}), replacement);
-        if (!hook || !hook->hook())
-            throw std::runtime_error(std::string{"[scrolloverview] Failed enabling decoration hook: "} + name);
+    auto&      hookMgr = ScrollOverview::Hooks::manager();
+    const auto install = [&hookMgr](CFunctionHook*& hook, const char* name, const char* signature, void* replacement) {
+        hook = hookMgr.registerFunctionHook(name, ScrollOverview::Hooks::EHookGroup::Persistent, findFnOrThrow(name, {signature}), replacement, true);
     };
     install(rectHook, "renderRect", "Render::GL::CHyprOpenGLImpl::renderRect(", reinterpret_cast<void*>(renderDecorationRect));
     install(textureHook, "renderTexture", "Render::GL::CHyprOpenGLImpl::renderTexture(", reinterpret_cast<void*>(renderDecorationTexture));
@@ -937,11 +936,9 @@ void initDecorationRenderer() {
 }
 
 void cleanupDecorationRenderer() {
-    for (auto hook : {&scissorHook, &textureHook, &rectHook}) {
-        if (*hook)
-            HyprlandAPI::removeFunctionHook(SCROLLOVERVIEW_HANDLE, *hook);
-        *hook = nullptr;
-    }
+    scissorHook = nullptr;
+    textureHook = nullptr;
+    rectHook    = nullptr;
 }
 
 bool shouldBlurBackground(const PHLWINDOW& window) {

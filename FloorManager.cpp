@@ -1,6 +1,7 @@
 #include "FloorManager.hpp"
 
 #include "Config.hpp"
+#include "HookManager.hpp"
 #include "IOverview.hpp"
 
 #include <algorithm>
@@ -35,7 +36,6 @@ using ScrollOverview::Floors::resolveFloorTarget;
 using ScrollOverview::Floors::trimWhitespace;
 
 std::unordered_map<MONITORID, std::unordered_map<int, int>> g_lastSlotByMonitorFloor;
-CHyprSignalListener                                         g_workspaceActiveListener;
 
 struct SSavedAnimConfig {
     std::string                                    name;
@@ -155,7 +155,8 @@ namespace ScrollOverview::Floors {
 
 void init() {
     g_lastSlotByMonitorFloor.clear();
-    g_workspaceActiveListener = Event::bus()->m_events.workspace.active.listen([](PHLWORKSPACE ws) { rememberWorkspace(ws); });
+    ScrollOverview::Hooks::manager().registerListener(
+        "workspace.active.floors", Event::bus()->m_events.workspace.active.listen([](PHLWORKSPACE ws) { rememberWorkspace(ws); }));
 
     for (const auto& w : State::workspaceState()->workspaces()) {
         const auto ws = w.lock();
@@ -165,7 +166,6 @@ void init() {
 }
 
 void shutdown() {
-    g_workspaceActiveListener.reset();
     g_lastSlotByMonitorFloor.clear();
 }
 

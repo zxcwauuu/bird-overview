@@ -1,4 +1,5 @@
 #include "Config.hpp"
+#include "HookManager.hpp"
 
 #include <algorithm>
 #include <config/shared/complex/ComplexDataType.hpp>
@@ -30,7 +31,6 @@ ScrollOverview::Config::TGestureRegistrar g_gestureRegistrar   = nullptr;
 using TMonitorValues = std::unordered_map<std::string, UP<::Config::Lua::ILuaConfigValue>>;
 std::unordered_map<std::string, TMonitorValues> g_monitorValues;
 std::unordered_map<std::string, SP<::Config::Values::IValue>> g_configDefinitions;
-CHyprSignalListener g_configPreReloadHook;
 
 int dispatcherFactoryLua(lua_State* L, std::string_view name);
 
@@ -485,7 +485,8 @@ static void defineConfigValues() {
 static void initializeMonitorConfig() {
     g_monitorValues.clear();
     g_configDefinitions.clear();
-    g_configPreReloadHook = Event::bus()->m_events.config.preReload.listen([] { g_monitorValues.clear(); });
+    ScrollOverview::Hooks::manager().registerListener(
+        "config.preReload.monitorValues", Event::bus()->m_events.config.preReload.listen([] { g_monitorValues.clear(); }));
     defineConfigValues();
 }
 

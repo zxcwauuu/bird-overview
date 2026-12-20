@@ -25,6 +25,7 @@ using namespace Hyprutils::String;
 #include "globals.hpp"
 #include "Config.hpp"
 #include "FloorManager.hpp"
+#include "HookManager.hpp"
 #include "PluginVersion.hpp"
 #include "scrollOverview.hpp"
 #include "OverviewGesture.hpp"
@@ -62,14 +63,8 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() {
 static bool renderingOverview = false;
 static bool damageFromSurface = false;
 static PHLMONITORREF renderingOverviewMonitor;
-static bool                g_scrollOverviewHooksActive      = false;
-static bool                g_scrollMoveMouseHookActive      = false;
 static bool                g_scrollMoveMouseHookUnavailable = false;
 static bool                g_scrollMoveMouseHookWarned      = false;
-static CHyprSignalListener g_configReloadHook;
-static CHyprSignalListener g_configPreReloadHook;
-static CHyprSignalListener g_nativeDragMouseMoveHook;
-static CHyprSignalListener g_renderPreHook;
 
 struct SRegisteredOverviewGesture {
     size_t                    fingerCount    = 0;
@@ -100,46 +95,23 @@ static Config::Actions::ActionResult hkChangeWorkspace(PHLWORKSPACE workspace) {
 }
 
 bool ensureScrollOverviewHooks() {
-    if (g_scrollOverviewHooksActive)
+    auto& hookMgr = ScrollOverview::Hooks::manager();
+    if (hookMgr.isGroupActive(ScrollOverview::Hooks::EHookGroup::OverviewActive))
         return true;
 
-    bool success = g_pScrollRenderWorkspaceHook->hook();
-    success      = success && g_pScrollScheduleFrameHook->hook();
-    success      = success && g_pScrollDamageSurfaceHook->hook();
-    success      = success && g_pScrollSendFrameEventsHook->hook();
-    success      = success && g_pScrollSurfaceFrameHook->hook();
-    success      = success && g_pScrollAddDamageHookA->hook();
-    success      = success && g_pScrollAddDamageHookB->hook();
-
-    if (!success) {
+    if (!hookMgr.enableGroup(ScrollOverview::Hooks::EHookGroup::OverviewActive)) {
         disableScrollOverviewHooks();
         failNotif("Failed enabling overview hooks (is other overview plugin enabled?)");
         return false;
     }
 
-    g_scrollOverviewHooksActive = true;
     reconcileNativeDragHook();
     return true;
 }
 
 void disableScrollOverviewHooks() {
     disableNativeDragHook();
-    if (g_pScrollAddDamageHookB)
-        g_pScrollAddDamageHookB->unhook();
-    if (g_pScrollAddDamageHookA)
-        g_pScrollAddDamageHookA->unhook();
-    if (g_pScrollSurfaceFrameHook)
-        g_pScrollSurfaceFrameHook->unhook();
-    if (g_pScrollSendFrameEventsHook)
-        g_pScrollSendFrameEventsHook->unhook();
-    if (g_pScrollDamageSurfaceHook)
-        g_pScrollDamageSurfaceHook->unhook();
-    if (g_pScrollScheduleFrameHook)
-        g_pScrollScheduleFrameHook->unhook();
-    if (g_pScrollRenderWorkspaceHook)
-        g_pScrollRenderWorkspaceHook->unhook();
-
-    g_scrollOverviewHooksActive = false;
+    ScrollOverview::Hooks::manager().disableGroup(ScrollOverview::Hooks::EHookGroup::OverviewActive);
 }
 
 static void hkMoveMouse(void* thisptr, const Vector2D& mousePos) {
@@ -147,7 +119,7 @@ static void hkMoveMouse(void* thisptr, const Vector2D& mousePos) {
 
     // Catch a drag that crossed the threshold during this native motion. The
     // early mouse listener handles drags whose threshold was already reached.
-    if (!g_unloading && g_scrollMoveMouseHookActive) {
+    if (!g_unloading && ScrollOverview::Hooks::manager().isGroupActive(ScrollOverview::Hooks::EHookGroup::NativeDrag)) {
         try {
             adoptNativeWindowDragIntoOverview();
         } catch (...) {
@@ -493,11 +465,7 @@ static void warnNativeDragUnavailable() {
 }
 
 static void disableNativeDragHook() {
-    if (!g_scrollMoveMouseHookActive)
-        return;
-
-    if (g_pScrollMoveMouseHook && g_pScrollMoveMouseHook->unhook())
-        g_scrollMoveMouseHookActive = false;
+    ScrollOverview::Hooks::manager().disableGroup(ScrollOverview::Hooks::EHookGroup::NativeDrag);
 }
 
 static void* findOptionalFn(const std::string& name, const std::string_view demangledNeedle) {
@@ -517,31 +485,32 @@ static void* findOptionalFn(const std::string& name, const std::string_view dema
 }
 
 static void reconcileNativeDragHook() {
-    const bool REQUESTED = !g_unloading && g_scrollOverviewHooksActive && !scrollOverviews().empty() && ScrollOverview::Config::hasCrossMonitorDragEnabled();
+    auto&      hookMgr   = ScrollOverview::Hooks::manager();
+    const bool REQUESTED = !g_unloading && hookMgr.isGroupActive(ScrollOverview::Hooks::EHookGroup::OverviewActive) && !scrollOverviews().empty() &&
+        ScrollOverview::Config::hasCrossMonitorDragEnabled();
 
     if (!REQUESTED) {
         disableNativeDragHook();
         return;
     }
 
-    if (g_scrollMoveMouseHookActive)
+    if (hookMgr.isGroupActive(ScrollOverview::Hooks::EHookGroup::NativeDrag))
         return;
 
     try {
-        if (!g_pScrollMoveMouseHook && !g_scrollMoveMouseHookUnavailable) {
+        if (!hookMgr.hasHook("moveMouse") && !g_scrollMoveMouseHookUnavailable) {
             const auto ADDRESS = findOptionalFn("moveMouse", "CLayoutManager::moveMouse(");
             if (ADDRESS)
-                g_pScrollMoveMouseHook = HyprlandAPI::createFunctionHook(SCROLLOVERVIEW_HANDLE, ADDRESS, rc<void*>(hkMoveMouse));
+                g_pScrollMoveMouseHook =
+                    hookMgr.registerFunctionHook("moveMouse", ScrollOverview::Hooks::EHookGroup::NativeDrag, ADDRESS, rc<void*>(hkMoveMouse), false);
 
             if (!g_pScrollMoveMouseHook)
                 g_scrollMoveMouseHookUnavailable = true;
         }
 
         if (!g_scrollMoveMouseHookUnavailable && g_pScrollMoveMouseHook) {
-            if (g_pScrollMoveMouseHook->hook()) {
-                g_scrollMoveMouseHookActive = true;
+            if (hookMgr.enableGroup(ScrollOverview::Hooks::EHookGroup::NativeDrag))
                 return;
-            }
 
             g_scrollMoveMouseHookUnavailable = true;
         }
@@ -719,56 +688,60 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[he] Version mismatch");
     }
 
+    auto& hookMgr = ScrollOverview::Hooks::manager();
+    hookMgr.setHandle(handle);
+    auto initGuard = hookMgr.makeInitGuard();
+
     OverviewWindow::initDecorationRenderer();
 
-    g_pScrollRenderWorkspaceHook = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE,
+    g_pScrollRenderWorkspaceHook = hookMgr.registerFunctionHook(
+        "renderWorkspace", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         // Hook the monitor/geometry overload, not the workspace/scene-mode overload.
         findFnOrThrow("renderWorkspace", {"Render::IHyprRenderer::renderWorkspace(Render::CRenderContext&, Hyprutils::Memory::CSharedPointer<Monitor::CMonitor>,"}),
-        rc<void*>(hkRenderWorkspace));
+        rc<void*>(hkRenderWorkspace), false);
 
-    g_pScrollScheduleFrameHook = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE, 
+    g_pScrollScheduleFrameHook = hookMgr.registerFunctionHook(
+        "scheduleFrame", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         findFnOrThrow("_ZN7Monitor8CMonitor13scheduleFrameEN10Aquamarine7IOutput19scheduleFrameReasonE", {""}),
-        rc<void*>(hkScheduleFrame));
+        rc<void*>(hkScheduleFrame), false);
 
-    g_pScrollDamageSurfaceHook = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE,
+    g_pScrollDamageSurfaceHook = hookMgr.registerFunctionHook(
+        "damageSurface", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         findFnOrThrow("damageSurface", {"CHyprRenderer::damageSurface(", "IHyprRenderer::damageSurface("}),
-        rc<void*>(hkDamageSurface));
+        rc<void*>(hkDamageSurface), false);
 
-    g_pScrollSendFrameEventsHook = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE,
+    g_pScrollSendFrameEventsHook = hookMgr.registerFunctionHook(
+        "sendFrameEventsToWorkspace", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         findFnOrThrow("sendFrameEventsToWorkspace", {"CHyprRenderer::sendFrameEventsToWorkspace(", "IHyprRenderer::sendFrameEventsToWorkspace("}),
-        rc<void*>(hkSendFrameEventsToWorkspace));
+        rc<void*>(hkSendFrameEventsToWorkspace), false);
 
-    g_pScrollSurfaceFrameHook = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE,
+    g_pScrollSurfaceFrameHook = hookMgr.registerFunctionHook(
+        "surfaceFrame", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         findFnOrThrow("_ZN18CWLSurfaceResource5frameERKNSt6chrono10time_pointINS0_3_V212steady_clockENS0_8durationIlSt5ratioILl1ELl1000000000EEEEEE", {""}),
-        rc<void*>(hkSurfaceFrame));
+        rc<void*>(hkSurfaceFrame), false);
 
-    g_pScrollAddDamageHookB = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE,
+    g_pScrollAddDamageHookB = hookMgr.registerFunctionHook(
+        "addDamageB", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         findFnOrThrow("addDamageEPK15pixman_region32", {"CMonitor::addDamage"}),
-        rc<void*>(hkAddDamageB));
+        rc<void*>(hkAddDamageB), false);
 
-    g_pScrollAddDamageHookA = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE,
+    g_pScrollAddDamageHookA = hookMgr.registerFunctionHook(
+        "addDamageA", ScrollOverview::Hooks::EHookGroup::OverviewActive,
         findFnOrThrow("_ZN7Monitor8CMonitor9addDamageERKN9Hyprutils4Math4CBoxE", {""}),
-        rc<void*>(hkAddDamageA));
+        rc<void*>(hkAddDamageA), false);
 
     // Keep this hook until plugin unload: finishing the last overview disables the
     // rendering hooks inside hkChangeWorkspace, which still needs its original function.
-    g_pScrollChangeWorkspaceHook = HyprlandAPI::createFunctionHook(
-        SCROLLOVERVIEW_HANDLE,
-        findFnOrThrow("changeWorkspace", {"Config::Actions::changeWorkspace(Hyprutils::Memory::CSharedPointer<Workspace::CHLWorkspace>)"}),
-        rc<void*>(hkChangeWorkspace));
-    if (!g_pScrollChangeWorkspaceHook || !g_pScrollChangeWorkspaceHook->hook()) {
+    void* changeWorkspaceAddr = findFnOrThrow("changeWorkspace", {"Config::Actions::changeWorkspace(Hyprutils::Memory::CSharedPointer<Workspace::CHLWorkspace>)"});
+    try {
+        g_pScrollChangeWorkspaceHook = hookMgr.registerFunctionHook(
+            "changeWorkspace", ScrollOverview::Hooks::EHookGroup::Persistent, changeWorkspaceAddr, rc<void*>(hkChangeWorkspace), true);
+    } catch (...) {
         failNotif("Failed enabling workspace change hook");
-        throw std::runtime_error("[scrolloverview] Failed enabling workspace change hook");
+        throw;
     }
 
-    g_renderPreHook = Event::bus()->m_events.render.pre.listen([](PHLMONITOR monitor) {
+    hookMgr.registerListener("render.pre", Event::bus()->m_events.render.pre.listen([](PHLMONITOR monitor) {
         if (CWorkspaceLabels::consumeIndexUpdated()) {
             const auto overviews = scrollOverviews();
             for (const auto& overview : overviews) {
@@ -778,13 +751,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
         if (const auto overview = scrollOverviewForMonitor(monitor))
             overview->onPreRender();
-    });
+    }));
 
-    g_configPreReloadHook = Event::bus()->m_events.config.preReload.listen([] {
+    hookMgr.registerListener("config.preReload.gestures", Event::bus()->m_events.config.preReload.listen([] {
         g_registeredGestures.clear();
-    });
+    }));
 
-    g_configReloadHook = Event::bus()->m_events.config.reloaded.listen([] {
+    hookMgr.registerListener("config.reloaded", Event::bus()->m_events.config.reloaded.listen([] {
         CWorkspaceLabels::clearResolverCache();
         const auto overviews = scrollOverviews();
         for (const auto& overview : overviews) {
@@ -792,9 +765,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                 overview->invalidateLabels();
         }
         reconcileNativeDragHook();
-    });
+    }));
 
-    g_nativeDragMouseMoveHook = Event::bus()->m_events.input.mouse.move.listen([](Vector2D, Event::SCallbackInfo& info) {
+    hookMgr.registerListener("input.mouse.move.nativeDrag", Event::bus()->m_events.input.mouse.move.listen([](Vector2D, Event::SCallbackInfo& info) {
         if (info.cancelled || g_unloading || scrollOverviews().empty())
             return;
 
@@ -804,7 +777,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         } catch (...) {
             // Keep native input working if adoption could not be completed.
         }
-    });
+    }));
 
     ScrollOverview::Config::registerDispatcher("overview", ::onOverviewDispatcher);
     ScrollOverview::Config::registerDispatcher("navigate", ::onNavigateDispatcher);
@@ -817,6 +790,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     ScrollOverview::Config::registerConfig();
     ScrollOverview::Floors::init();
 
+    initGuard.commit();
     return {"scrolloverview", "A plugin for an overview", "Vaxry, yayuuu, zxcwauuu", SCROLLOVERVIEW_VERSION};
 }
 
@@ -824,17 +798,25 @@ APICALL EXPORT void PLUGIN_EXIT() {
     Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).removeAllOfType("CScrollOverviewPassElement");
 
     g_unloading = true;
+    auto& hookMgr = ScrollOverview::Hooks::manager();
     ScrollOverview::Floors::shutdown();
-    g_nativeDragMouseMoveHook.reset();
-    g_renderPreHook.reset();
-    g_configReloadHook.reset();
-    g_configPreReloadHook.reset();
+    hookMgr.detachListeners();
     if (g_pScrollChangeWorkspaceHook)
         g_pScrollChangeWorkspaceHook->unhook();
     clearScrollOverviews();
     disableScrollOverviewHooks();
     CWorkspaceLabels::shutdown();
+    hookMgr.shutdown();
     OverviewWindow::cleanupDecorationRenderer();
+    g_pScrollRenderWorkspaceHook = nullptr;
+    g_pScrollAddDamageHookA      = nullptr;
+    g_pScrollAddDamageHookB      = nullptr;
+    g_pScrollDamageSurfaceHook   = nullptr;
+    g_pScrollScheduleFrameHook   = nullptr;
+    g_pScrollSendFrameEventsHook = nullptr;
+    g_pScrollSurfaceFrameHook    = nullptr;
+    g_pScrollMoveMouseHook       = nullptr;
+    g_pScrollChangeWorkspaceHook = nullptr;
 
     if (g_pTrackpadGestures) {
         for (const auto& g : g_registeredGestures)
