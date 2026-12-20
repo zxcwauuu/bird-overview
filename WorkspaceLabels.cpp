@@ -1,15 +1,19 @@
 #include "WorkspaceLabels.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -25,10 +29,39 @@ namespace fs = std::filesystem;
 
 namespace {
 
+constexpr size_t kIconPathCacheMaxEntries    = 1024;
+constexpr size_t kIconPathCacheMaxBytes      = 1 * 1024 * 1024;
+constexpr size_t kIconSurfaceCacheMaxEntries = 512;
+constexpr size_t kIconSurfaceCacheMaxBytes   = 8 * 1024 * 1024;
+constexpr size_t kMaxDesktopIndexEntries     = 8192;
+constexpr size_t kMaxIconIndexEntries        = 32768;
+constexpr size_t kMaxVerifiedAbsIcons        = 4096;
+
 struct SDesktopAppInfo {
     std::string name;
     std::string icon;
     bool        noDisplay = false;
+};
+
+struct SIconCandidate {
+    std::string path;
+    int64_t     score = 0;
+};
+
+struct SIndexConfig {
+    std::string           home;
+    std::string           dataHome;
+    std::vector<fs::path> systemDataDirs;
+    std::string           configDir;
+};
+
+struct SResolverIndex {
+    std::unordered_map<std::string, SDesktopAppInfo> byWMClass;
+    std::unordered_map<std::string, SDesktopAppInfo> byDesktopId;
+    std::unordered_map<std::string, SDesktopAppInfo> byExecBase;
+    std::unordered_map<std::string, SIconCandidate>  iconByName;
+    std::unordered_map<std::string, SIconCandidate>  iconByLowerName;
+    std::unordered_set<std::string>                  verifiedAbsIcons;
 };
 
 struct SAppEntry {
@@ -147,12 +180,40 @@ int infoScore(const SDesktopAppInfo& info) {
     return score;
 }
 
-void insertBest(std::unordered_map<std::string, SDesktopAppInfo>& map, const std::string& key, const SDesktopAppInfo& info) {
+void insertBest(std::unordered_map<std::string, SDesktopAppInfo>& map, const std::string& key, const SDesktopAppInfo& info, size_t maxEntries) {
     if (key.empty())
         return;
     auto it = map.find(key);
-    if (it == map.end() || infoScore(info) > infoScore(it->second))
-        map[key] = info;
+    if (it != map.end()) {
+        if (infoScore(info) > infoScore(it->second))
+            it->second = info;
+        return;
+    }
+    if (map.size() < maxEntries)
+        map.emplace(key, info);
+}
+
+void insertBestIcon(std::unordered_map<std::string, SIconCandidate>& map, const std::string& key, const std::string& path, int64_t score, size_t maxEntries) {
+    if (key.empty())
+        return;
+    auto it = map.find(key);
+    if (it != map.end()) {
+        if (score > it->second.score)
+            it->second = SIconCandidate{.path = path, .score = score};
+        return;
+    }
+    if (map.size() < maxEntries)
+        map.emplace(key, SIconCandidate{.path = path, .score = score});
+}
+
+SIndexConfig captureIndexConfig() {
+    const auto home = homeDir();
+    return SIndexConfig{
+        .home           = home,
+        .dataHome       = xdgDataHome(),
+        .systemDataDirs = xdgSystemDataDirs(),
+        .configDir      = envOr("XDG_CONFIG_HOME", home.empty() ? "" : home + "/.config"),
+    };
 }
 
 int iconCandidateScore(const fs::path& p, size_t themeOrder) {
@@ -190,8 +251,38 @@ class CAppResolver {
         return inst;
     }
 
-    SDesktopAppInfo resolveApp(const std::string& appID, const std::string& initialAppID) {
-        ensureDesktopIndex();
+    ~CAppResolver() {
+        shutdown();
+    }
+
+    // Must be called strictly on the render thread.
+    // Lazily starts background indexing and syncs render-thread caches when a new index publishes.
+    uint64_t syncRenderCaches() {
+        ensureIndexingStarted();
+
+        const uint64_t pubGen       = m_publishedGeneration.load(std::memory_order_acquire);
+        const bool     clearPending = m_clearRenderCachesPending.exchange(false, std::memory_order_acq_rel);
+
+        if (pubGen != m_renderCacheGen || clearPending) {
+            if (pubGen != m_renderCacheGen) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_cachedIndex    = m_index;
+                m_renderCacheGen = m_publishedGeneration.load(std::memory_order_relaxed);
+            }
+            m_iconPathCache.clear();
+            m_iconSurfaceCache.clear();
+        }
+
+        return m_renderCacheGen;
+    }
+
+    // Must be called strictly on the render thread after syncRenderCaches().
+    SDesktopAppInfo resolveApp(const std::string& appID, const std::string& initialAppID) const {
+        const std::string fallback = !appID.empty() ? appID : initialAppID;
+        if (!m_cachedIndex)
+            return SDesktopAppInfo{.name = fallback, .icon = ""};
+
+        const auto& idx = *m_cachedIndex;
 
         auto tryLookup = [&](const std::string& id) -> const SDesktopAppInfo* {
             if (id.empty())
@@ -201,22 +292,22 @@ class CAppResolver {
             if (low.size() > 8 && low.ends_with(".desktop"))
                 low.resize(low.size() - 8);
 
-            if (auto it = m_byWMClass.find(low); it != m_byWMClass.end())
+            if (auto it = idx.byWMClass.find(low); it != idx.byWMClass.end())
                 return &it->second;
-            if (auto it = m_byDesktopId.find(low); it != m_byDesktopId.end())
+            if (auto it = idx.byDesktopId.find(low); it != idx.byDesktopId.end())
                 return &it->second;
-            if (auto it = m_byExecBase.find(low); it != m_byExecBase.end())
+            if (auto it = idx.byExecBase.find(low); it != idx.byExecBase.end())
                 return &it->second;
 
             // Reverse-DNS last segment (e.g. org.mozilla.firefox -> firefox)
             const auto dot = low.rfind('.');
             if (dot != std::string::npos && dot + 1 < low.size()) {
                 const auto tail = low.substr(dot + 1);
-                if (auto it = m_byWMClass.find(tail); it != m_byWMClass.end())
+                if (auto it = idx.byWMClass.find(tail); it != idx.byWMClass.end())
                     return &it->second;
-                if (auto it = m_byDesktopId.find(tail); it != m_byDesktopId.end())
+                if (auto it = idx.byDesktopId.find(tail); it != idx.byDesktopId.end())
                     return &it->second;
-                if (auto it = m_byExecBase.find(tail); it != m_byExecBase.end())
+                if (auto it = idx.byExecBase.find(tail); it != idx.byExecBase.end())
                     return &it->second;
             }
             return nullptr;
@@ -227,44 +318,46 @@ class CAppResolver {
         if (const auto* info = tryLookup(initialAppID))
             return *info;
 
-        const std::string fallback = !appID.empty() ? appID : initialAppID;
         return SDesktopAppInfo{.name = fallback, .icon = toLower(fallback)};
     }
 
+    // Must be called strictly on the render thread after syncRenderCaches().
     std::string resolveIconPath(const std::string& iconName) {
-        if (iconName.empty())
+        if (iconName.empty() || !m_cachedIndex)
             return {};
 
-        if (auto it = m_iconPathCache.find(iconName); it != m_iconPathCache.end())
-            return it->second;
+        if (const auto* cached = m_iconPathCache.find(iconName))
+            return *cached;
 
-        ensureIconThemes();
-
-        std::string resolved = findIconPathImpl(iconName);
+        std::string resolved = findIconPathInIndex(*m_cachedIndex, iconName);
         if (resolved.empty()) {
             const auto stripped = stripKnownIconExt(iconName);
             if (stripped != iconName)
-                resolved = findIconPathImpl(stripped);
+                resolved = findIconPathInIndex(*m_cachedIndex, stripped);
         }
         if (resolved.empty()) {
             const auto low = toLower(stripKnownIconExt(iconName));
             if (low != iconName)
-                resolved = findIconPathImpl(low);
-            if (resolved.empty())
-                resolved = findIconInFallbackIndex(low);
+                resolved = findIconPathInIndex(*m_cachedIndex, low);
+            if (resolved.empty()) {
+                if (auto it = m_cachedIndex->iconByLowerName.find(low); it != m_cachedIndex->iconByLowerName.end())
+                    resolved = it->second.path;
+            }
         }
 
-        m_iconPathCache.emplace(iconName, resolved);
+        const size_t entryBytes = iconName.size() + resolved.size() + 64;
+        m_iconPathCache.put(iconName, resolved, entryBytes);
         return resolved;
     }
 
+    // Must be called strictly on the render thread.
     TCairoSurfacePtr loadIconSurface(const std::string& iconPath, int sizePx) {
         if (iconPath.empty() || sizePx <= 0)
             return nullptr;
 
         const std::string cacheKey = iconPath + "#" + std::to_string(sizePx);
-        if (auto it = m_iconSurfaceCache.find(cacheKey); it != m_iconSurfaceCache.end())
-            return it->second;
+        if (const auto* cached = m_iconSurfaceCache.find(cacheKey))
+            return *cached;
 
         TCairoSurfacePtr result;
         const auto       ext = toLower(fs::path(iconPath).extension().string());
@@ -275,53 +368,171 @@ class CAppResolver {
             result = loadPng(iconPath, sizePx);
         }
 
-        m_iconSurfaceCache.emplace(cacheKey, result);
+        const size_t entryBytes = result ? static_cast<size_t>(sizePx) * static_cast<size_t>(sizePx) * 4 : (cacheKey.size() + 64);
+        m_iconSurfaceCache.put(cacheKey, result, entryBytes);
         return result;
     }
 
     void clearCache() {
-        m_desktopIndexed     = false;
-        m_iconThemesLoaded   = false;
-        m_fallbackIndexBuilt = false;
-        m_byWMClass.clear();
-        m_byDesktopId.clear();
-        m_byExecBase.clear();
-        m_iconThemeDirs.clear();
-        m_pixmapDirs.clear();
-        m_iconPathCache.clear();
-        m_fallbackIconIndex.clear();
+        const auto cfg = captureIndexConfig();
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_shuttingDown)
+                return;
+
+            m_pendingConfig = cfg;
+            ++m_requestedGeneration;
+            m_activeTargetGen.store(m_requestedGeneration, std::memory_order_release);
+            m_startedAtomic.store(true, std::memory_order_release);
+            m_clearRenderCachesPending.store(true, std::memory_order_release);
+
+            if (!m_worker.joinable())
+                m_worker = std::thread([this] { workerLoop(); });
+        }
+
+        m_cv.notify_all();
+    }
+
+    bool consumeIndexUpdated() {
+        return m_indexUpdated.exchange(false, std::memory_order_acq_rel);
+    }
+
+    uint64_t indexGeneration() const {
+        return m_publishedGeneration.load(std::memory_order_acquire);
+    }
+
+    void shutdown() {
+        std::thread workerToJoin;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_shuttingDown = true;
+            m_stopRequested = true;
+            m_shuttingDownAtomic.store(true, std::memory_order_release);
+            m_stopAtomic.store(true, std::memory_order_release);
+            workerToJoin = std::move(m_worker);
+        }
+
+        m_cv.notify_all();
+        if (workerToJoin.joinable())
+            workerToJoin.join();
+
         m_iconSurfaceCache.clear();
+        m_iconPathCache.clear();
+        m_cachedIndex.reset();
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_index.reset();
     }
 
   private:
-    bool                                              m_desktopIndexed      = false;
-    bool                                              m_iconThemesLoaded    = false;
-    bool                                              m_fallbackIndexBuilt  = false;
-    std::unordered_map<std::string, SDesktopAppInfo>  m_byWMClass;
-    std::unordered_map<std::string, SDesktopAppInfo>  m_byDesktopId;
-    std::unordered_map<std::string, SDesktopAppInfo>  m_byExecBase;
-    std::vector<fs::path>                             m_iconThemeDirs;
-    std::vector<fs::path>                             m_pixmapDirs;
-    std::unordered_map<std::string, std::string>      m_iconPathCache;
-    std::unordered_map<std::string, std::pair<std::string, int>> m_fallbackIconIndex;
-    std::unordered_map<std::string, TCairoSurfacePtr> m_iconSurfaceCache;
+    // Shared state protected by m_mutex (except atomics).
+    std::mutex                          m_mutex;
+    std::condition_variable             m_cv;
+    std::thread                         m_worker;
+    bool                                m_shuttingDown        = false;
+    bool                                m_stopRequested       = false;
+    uint64_t                            m_requestedGeneration = 0;
+    uint64_t                            m_lastAttemptedGen    = 0;
+    SIndexConfig                        m_pendingConfig;
+    std::shared_ptr<const SResolverIndex> m_index;
 
-    void ensureDesktopIndex() {
-        if (m_desktopIndexed)
+    std::atomic<bool>                   m_startedAtomic{false};
+    std::atomic<bool>                   m_shuttingDownAtomic{false};
+    std::atomic<bool>                   m_stopAtomic{false};
+    std::atomic<uint64_t>               m_activeTargetGen{0};
+    std::atomic<uint64_t>               m_publishedGeneration{0};
+    std::atomic<bool>                   m_indexUpdated{false};
+    std::atomic<bool>                   m_clearRenderCachesPending{false};
+
+    // Render-thread-only caches (ensures Cairo surfaces are created/destroyed only on render thread).
+    std::shared_ptr<const SResolverIndex>       m_cachedIndex;
+    uint64_t                                    m_renderCacheGen = 0;
+    CLruCache<std::string, std::string>         m_iconPathCache{kIconPathCacheMaxEntries, kIconPathCacheMaxBytes};
+    CLruCache<std::string, TCairoSurfacePtr>    m_iconSurfaceCache{kIconSurfaceCacheMaxEntries, kIconSurfaceCacheMaxBytes};
+
+    void ensureIndexingStarted() {
+        if (m_startedAtomic.load(std::memory_order_acquire) || m_shuttingDownAtomic.load(std::memory_order_acquire))
             return;
-        m_desktopIndexed = true;
 
+        const auto cfg = captureIndexConfig();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_shuttingDown || m_worker.joinable() || m_requestedGeneration > 0)
+                return;
+
+            m_pendingConfig = cfg;
+            m_requestedGeneration = 1;
+            m_activeTargetGen.store(1, std::memory_order_release);
+            m_startedAtomic.store(true, std::memory_order_release);
+            m_worker = std::thread([this] { workerLoop(); });
+        }
+    }
+
+    bool shouldAbort(uint64_t targetGen) const {
+        return m_stopAtomic.load(std::memory_order_acquire) ||
+               m_activeTargetGen.load(std::memory_order_acquire) != targetGen;
+    }
+
+    void workerLoop() {
+        while (true) {
+            uint64_t     targetGen = 0;
+            SIndexConfig cfg;
+
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [&] { return m_stopRequested || m_requestedGeneration > m_lastAttemptedGen; });
+                if (m_stopRequested)
+                    return;
+
+                targetGen          = m_requestedGeneration;
+                cfg                = m_pendingConfig;
+                m_lastAttemptedGen = targetGen;
+            }
+
+            auto newIndex = std::make_shared<SResolverIndex>(buildIndex(cfg, targetGen));
+
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_stopRequested)
+                    return;
+                if (m_requestedGeneration != targetGen)
+                    continue;
+
+                m_index = std::move(newIndex);
+                m_publishedGeneration.store(targetGen, std::memory_order_release);
+                m_indexUpdated.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    SResolverIndex buildIndex(const SIndexConfig& cfg, uint64_t targetGen) const {
+        SResolverIndex index;
+
+        buildDesktopIndex(index, cfg, targetGen);
+        if (shouldAbort(targetGen))
+            return index;
+
+        std::vector<fs::path> iconThemeDirs;
+        std::vector<fs::path> pixmapDirs;
+        collectIconThemes(cfg, iconThemeDirs, pixmapDirs, targetGen);
+        if (shouldAbort(targetGen))
+            return index;
+
+        buildIconIndex(index, iconThemeDirs, pixmapDirs, targetGen);
+        return index;
+    }
+
+    void buildDesktopIndex(SResolverIndex& index, const SIndexConfig& cfg, uint64_t targetGen) const {
         std::vector<fs::path> appDirs;
-        const auto            home     = homeDir();
-        const auto            dataHome = xdgDataHome();
 
-        if (!dataHome.empty())
-            addUniquePath(appDirs, fs::path(dataHome) / "applications");
+        if (!cfg.dataHome.empty())
+            addUniquePath(appDirs, fs::path(cfg.dataHome) / "applications");
 
-        if (!home.empty())
-            addUniquePath(appDirs, fs::path(home) / ".local/share/flatpak/exports/share/applications");
+        if (!cfg.home.empty())
+            addUniquePath(appDirs, fs::path(cfg.home) / ".local/share/flatpak/exports/share/applications");
 
-        for (const auto& dir : xdgSystemDataDirs())
+        for (const auto& dir : cfg.systemDataDirs)
             addUniquePath(appDirs, dir / "applications");
 
         addUniquePath(appDirs, "/usr/local/share/applications");
@@ -329,6 +540,9 @@ class CAppResolver {
         addUniquePath(appDirs, "/var/lib/flatpak/exports/share/applications");
 
         for (const auto& dir : appDirs) {
+            if (shouldAbort(targetGen))
+                return;
+
             std::error_code dirEc;
             if (!fs::exists(dir, dirEc) || !fs::is_directory(dir, dirEc))
                 continue;
@@ -336,18 +550,21 @@ class CAppResolver {
             std::error_code iterEc;
             for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, iterEc);
                  !iterEc && it != fs::recursive_directory_iterator(); it.increment(iterEc)) {
+                if (shouldAbort(targetGen))
+                    return;
+
                 std::error_code fileEc;
                 if (!it->is_regular_file(fileEc))
                     continue;
                 if (it->path().extension() != ".desktop")
                     continue;
 
-                parseDesktopFile(it->path());
+                parseDesktopFile(index, it->path());
             }
         }
     }
 
-    void parseDesktopFile(const fs::path& filePath) {
+    void parseDesktopFile(SResolverIndex& index, const fs::path& filePath) const {
         std::ifstream in(filePath);
         if (!in.is_open())
             return;
@@ -401,22 +618,26 @@ class CAppResolver {
         if (!type.empty() && type != "Application")
             return;
 
+        if (!icon.empty() && icon.front() == '/' && index.verifiedAbsIcons.size() < kMaxVerifiedAbsIcons) {
+            std::error_code ec;
+            if (fs::is_regular_file(icon, ec))
+                index.verifiedAbsIcons.insert(icon);
+        }
+
         const SDesktopAppInfo info{.name = name, .icon = icon, .noDisplay = noDisplay};
         const auto            stem = toLower(filePath.stem().string());
-        insertBest(m_byDesktopId, stem, info);
-        insertBest(m_byWMClass, toLower(wmClass), info);
-        insertBest(m_byExecBase, extractExecBasename(execLine), info);
+        insertBest(index.byDesktopId, stem, info, kMaxDesktopIndexEntries);
+        insertBest(index.byWMClass, toLower(wmClass), info, kMaxDesktopIndexEntries);
+        insertBest(index.byExecBase, extractExecBasename(execLine), info, kMaxDesktopIndexEntries);
     }
 
-    std::vector<std::string> readConfiguredIconThemes() {
+    std::vector<std::string> readConfiguredIconThemes(const SIndexConfig& cfg) const {
         std::vector<std::string> themes;
-        const auto               home      = homeDir();
-        const auto               configDir = envOr("XDG_CONFIG_HOME", home.empty() ? "" : home + "/.config");
-        if (configDir.empty())
+        if (cfg.configDir.empty())
             return themes;
 
         auto readIniKey = [&](const char* relPath, const char* section, const char* keyName) {
-            std::ifstream in(fs::path(configDir) / relPath);
+            std::ifstream in(fs::path(cfg.configDir) / relPath);
             if (!in.is_open())
                 return;
 
@@ -457,7 +678,7 @@ class CAppResolver {
         return themes;
     }
 
-    std::vector<std::string> readThemeInherits(const fs::path& themeDir) {
+    std::vector<std::string> readThemeInherits(const fs::path& themeDir) const {
         std::ifstream in(themeDir / "index.theme");
         if (!in.is_open())
             return {};
@@ -471,39 +692,33 @@ class CAppResolver {
         return {};
     }
 
-    void ensureIconThemes() {
-        if (m_iconThemesLoaded)
-            return;
-        m_iconThemesLoaded = true;
-
-        const auto            home     = homeDir();
-        const auto            dataHome = xdgDataHome();
+    void collectIconThemes(const SIndexConfig& cfg, std::vector<fs::path>& iconThemeDirs, std::vector<fs::path>& pixmapDirs, uint64_t targetGen) const {
         std::vector<fs::path> iconRoots;
 
-        if (!home.empty())
-            addUniquePath(iconRoots, fs::path(home) / ".icons");
-        if (!dataHome.empty()) {
-            addUniquePath(iconRoots, fs::path(dataHome) / "icons");
-            addUniquePath(m_pixmapDirs, fs::path(dataHome) / "pixmaps");
+        if (!cfg.home.empty())
+            addUniquePath(iconRoots, fs::path(cfg.home) / ".icons");
+        if (!cfg.dataHome.empty()) {
+            addUniquePath(iconRoots, fs::path(cfg.dataHome) / "icons");
+            addUniquePath(pixmapDirs, fs::path(cfg.dataHome) / "pixmaps");
         }
-        if (!home.empty()) {
-            addUniquePath(iconRoots, fs::path(home) / ".local/share/icons");
-            addUniquePath(iconRoots, fs::path(home) / ".local/share/flatpak/exports/share/icons");
+        if (!cfg.home.empty()) {
+            addUniquePath(iconRoots, fs::path(cfg.home) / ".local/share/icons");
+            addUniquePath(iconRoots, fs::path(cfg.home) / ".local/share/flatpak/exports/share/icons");
         }
 
         // $XDG_DATA_DIRS (NixOS profiles, custom prefixes, ...).
-        for (const auto& dir : xdgSystemDataDirs()) {
+        for (const auto& dir : cfg.systemDataDirs) {
             addUniquePath(iconRoots, dir / "icons");
-            addUniquePath(m_pixmapDirs, dir / "pixmaps");
+            addUniquePath(pixmapDirs, dir / "pixmaps");
         }
 
         addUniquePath(iconRoots, "/usr/local/share/icons");
         addUniquePath(iconRoots, "/usr/share/icons");
         addUniquePath(iconRoots, "/var/lib/flatpak/exports/share/icons");
-        addUniquePath(m_pixmapDirs, "/usr/local/share/pixmaps");
-        addUniquePath(m_pixmapDirs, "/usr/share/pixmaps");
+        addUniquePath(pixmapDirs, "/usr/local/share/pixmaps");
+        addUniquePath(pixmapDirs, "/usr/share/pixmaps");
 
-        std::vector<std::string>        queue = readConfiguredIconThemes();
+        std::vector<std::string> queue = readConfiguredIconThemes(cfg);
         queue.emplace_back("breeze-dark");
         queue.emplace_back("breeze");
         queue.emplace_back("Adwaita");
@@ -512,17 +727,23 @@ class CAppResolver {
         std::unordered_set<std::string> visited;
 
         for (size_t i = 0; i < queue.size(); ++i) {
+            if (shouldAbort(targetGen))
+                return;
+
             const auto themeName = queue[i];
             if (themeName.empty() || !visited.insert(themeName).second)
                 continue;
 
             for (const auto& root : iconRoots) {
+                if (shouldAbort(targetGen))
+                    return;
+
                 std::error_code ec;
                 const auto      dir = root / themeName;
                 if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec))
                     continue;
 
-                addUniquePath(m_iconThemeDirs, dir);
+                addUniquePath(iconThemeDirs, dir);
                 for (const auto& parent : readThemeInherits(dir)) {
                     if (!visited.contains(parent))
                         queue.push_back(parent);
@@ -531,14 +752,20 @@ class CAppResolver {
         }
     }
 
-    std::string findIconPathImpl(const std::string& iconName) {
+    static std::string findIconPathInIndex(const SResolverIndex& index, const std::string& iconName) {
         if (iconName.empty())
             return {};
 
-        std::error_code ec;
-        if (iconName.front() == '/' && fs::is_regular_file(iconName, ec))
-            return iconName;
+        if (iconName.front() == '/')
+            return index.verifiedAbsIcons.contains(iconName) ? iconName : std::string{};
 
+        if (auto it = index.iconByName.find(iconName); it != index.iconByName.end())
+            return it->second.path;
+
+        return {};
+    }
+
+    void buildIconIndex(SResolverIndex& index, const std::vector<fs::path>& iconThemeDirs, const std::vector<fs::path>& pixmapDirs, uint64_t targetGen) const {
         static const std::vector<std::string> subdirs = {
             "scalable/apps",
             "apps/scalable",
@@ -590,85 +817,10 @@ class CAppResolver {
             "symbolic/status",
         };
 
-        for (const auto& themeDir : m_iconThemeDirs) {
-            for (const auto& sub : subdirs) {
-                const auto base = themeDir / sub;
-                if (!fs::is_directory(base, ec))
-                    continue;
+        auto indexFlatDir = [&](const fs::path& dir, size_t themeOrder, size_t subOrder, bool allowNoExt) {
+            if (shouldAbort(targetGen))
+                return;
 
-                for (const char* ext : {".svg", ".png"}) {
-                    const auto candidate = base / (iconName + ext);
-                    if (fs::is_regular_file(candidate, ec))
-                        return candidate.string();
-                }
-            }
-        }
-
-        for (const auto& pixmaps : m_pixmapDirs) {
-            if (!fs::is_directory(pixmaps, ec))
-                continue;
-
-            for (const char* ext : {".svg", ".png", ""}) {
-                const auto candidate = pixmaps / (iconName + ext);
-                if (fs::is_regular_file(candidate, ec))
-                    return candidate.string();
-            }
-        }
-
-        return {};
-    }
-
-    void ensureFallbackIconIndex() {
-        if (m_fallbackIndexBuilt)
-            return;
-        m_fallbackIndexBuilt = true;
-
-        static const std::vector<std::string> fallbackSubdirs = {
-            "scalable/apps",
-            "apps/scalable",
-            "48x48/apps",
-            "64x64/apps",
-            "128x128/apps",
-            "256x256/apps",
-            "512x512/apps",
-            "192x192/apps",
-            "96x96/apps",
-            "32x32/apps",
-            "24x24/apps",
-            "22x22/apps",
-            "16x16/apps",
-            "apps/48",
-            "apps/64",
-            "apps/128",
-            "apps/256",
-            "apps/32",
-            "apps/24",
-            "apps/22",
-            "apps/16",
-            "scalable/categories",
-            "scalable/places",
-            "scalable/devices",
-            "scalable/status",
-            "48x48/categories",
-            "48x48/places",
-            "48x48/devices",
-            "48x48/status",
-            "categories/48",
-            "categories/32",
-            "places/48",
-            "places/32",
-            "devices/48",
-            "devices/32",
-            "status/48",
-            "status/32",
-            "symbolic/apps",
-            "symbolic/categories",
-            "symbolic/places",
-            "symbolic/devices",
-            "symbolic/status",
-        };
-
-        auto indexFlatDir = [&](const fs::path& dir, size_t themeOrder) {
             std::error_code dirEc;
             if (!fs::is_directory(dir, dirEc))
                 return;
@@ -676,40 +828,50 @@ class CAppResolver {
             std::error_code iterEc;
             for (auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, iterEc);
                  !iterEc && it != fs::directory_iterator(); it.increment(iterEc)) {
+                if (shouldAbort(targetGen))
+                    return;
+
                 std::error_code fileEc;
                 if (!it->is_regular_file(fileEc))
                     continue;
 
                 const auto ext = toLower(it->path().extension().string());
-                if (ext != ".svg" && ext != ".png")
+                int64_t    extScore = 0;
+                if (ext == ".svg")
+                    extScore = 3;
+                else if (ext == ".png")
+                    extScore = 2;
+                else if (allowNoExt && ext.empty())
+                    extScore = 1;
+                else
                     continue;
 
-                const auto stem  = toLower(it->path().stem().string());
-                const int  score = iconCandidateScore(it->path(), themeOrder);
+                const auto    fullPath   = it->path().string();
+                const auto    exactStem  = it->path().stem().string();
+                const auto    lowerStem  = toLower(exactStem);
+                const int64_t exactScore = (1000000LL - static_cast<int64_t>(themeOrder)) * 100000LL +
+                                           (1000LL - static_cast<int64_t>(subOrder)) * 10LL + extScore;
+                const int64_t lowerScore = static_cast<int64_t>(iconCandidateScore(it->path(), themeOrder));
 
-                auto found = m_fallbackIconIndex.find(stem);
-                if (found == m_fallbackIconIndex.end() || score > found->second.second)
-                    m_fallbackIconIndex[stem] = {it->path().string(), score};
+                insertBestIcon(index.iconByName, exactStem, fullPath, exactScore, kMaxIconIndexEntries);
+                insertBestIcon(index.iconByLowerName, lowerStem, fullPath, lowerScore, kMaxIconIndexEntries);
             }
         };
 
-        for (size_t i = 0; i < m_iconThemeDirs.size(); ++i) {
-            for (const auto& sub : fallbackSubdirs)
-                indexFlatDir(m_iconThemeDirs[i] / sub, i);
+        for (size_t i = 0; i < iconThemeDirs.size(); ++i) {
+            for (size_t j = 0; j < subdirs.size(); ++j) {
+                if (shouldAbort(targetGen))
+                    return;
+                indexFlatDir(iconThemeDirs[i] / subdirs[j], i, j, false);
+            }
         }
 
-        for (const auto& pixmaps : m_pixmapDirs)
-            indexFlatDir(pixmaps, m_iconThemeDirs.size());
-    }
-
-    std::string findIconInFallbackIndex(const std::string& lowerIconName) {
-        if (lowerIconName.empty())
-            return {};
-
-        ensureFallbackIconIndex();
-        if (auto it = m_fallbackIconIndex.find(lowerIconName); it != m_fallbackIconIndex.end())
-            return it->second.first;
-        return {};
+        const size_t pixmapThemeOrder = iconThemeDirs.size();
+        for (size_t i = 0; i < pixmapDirs.size(); ++i) {
+            if (shouldAbort(targetGen))
+                return;
+            indexFlatDir(pixmapDirs[i], pixmapThemeOrder, i, true);
+        }
     }
 
     TCairoSurfacePtr loadSvg(const std::string& path, int sizePx) {
@@ -806,6 +968,18 @@ void CWorkspaceLabels::clearResolverCache() {
     CAppResolver::instance().clearCache();
 }
 
+bool CWorkspaceLabels::consumeIndexUpdated() {
+    return CAppResolver::instance().consumeIndexUpdated();
+}
+
+uint64_t CWorkspaceLabels::indexGeneration() {
+    return CAppResolver::instance().indexGeneration();
+}
+
+void CWorkspaceLabels::shutdown() {
+    CAppResolver::instance().shutdown();
+}
+
 SP<Render::ITexture> CWorkspaceLabels::getFloorBadgeTexture(int floor, float monitorScale) {
     if (floor < 1)
         return nullptr;
@@ -814,8 +988,8 @@ SP<Render::ITexture> CWorkspaceLabels::getFloorBadgeTexture(int floor, float mon
     const std::string text     = "F" + std::to_string(floor);
     const std::string cacheKey = text + "@" + std::to_string(static_cast<int>(std::round(scale * 100.F)));
 
-    if (auto it = m_floorBadgeCache.find(cacheKey); it != m_floorBadgeCache.end())
-        return it->second;
+    if (const auto* cached = m_floorBadgeCache.find(cacheKey))
+        return *cached;
 
     const int    padX         = std::max(7, static_cast<int>(std::round(9.0 * scale)));
     const int    padY         = std::max(3, static_cast<int>(std::round(4.0 * scale)));
@@ -882,7 +1056,8 @@ SP<Render::ITexture> CWorkspaceLabels::getFloorBadgeTexture(int floor, float mon
     SP<Render::ITexture> tex = g_pHyprRenderer->createTexture(surf);
     cairo_surface_destroy(surf);
 
-    m_floorBadgeCache.emplace(cacheKey, tex);
+    const size_t entryBytes = tex ? static_cast<size_t>(surfW) * static_cast<size_t>(surfH) * 4 : (cacheKey.size() + 64);
+    m_floorBadgeCache.put(cacheKey, tex, entryBytes);
     return tex;
 }
 
@@ -890,8 +1065,14 @@ SP<Render::ITexture> CWorkspaceLabels::getLabelTexture(const std::vector<PHLWIND
     if (windows.empty())
         return nullptr;
 
-    const float scale    = std::max(0.5F, monitorScale);
-    auto&       resolver = CAppResolver::instance();
+    const float    scale      = std::max(0.5F, monitorScale);
+    auto&          resolver   = CAppResolver::instance();
+    const uint64_t currentGen = resolver.syncRenderCaches();
+
+    if (m_cachedIndexGen != currentGen) {
+        m_textureCache.clear();
+        m_cachedIndexGen = currentGen;
+    }
 
     std::vector<SAppEntry>                  entries;
     std::unordered_map<std::string, size_t> indexByKey;
@@ -939,8 +1120,8 @@ SP<Render::ITexture> CWorkspaceLabels::getLabelTexture(const std::vector<PHLWIND
         cacheKey += ';';
     }
 
-    if (auto it = m_textureCache.find(cacheKey); it != m_textureCache.end())
-        return it->second;
+    if (const auto* cached = m_textureCache.find(cacheKey))
+        return *cached;
 
     const int    iconSize     = std::max(21, static_cast<int>(std::round(30.0 * scale)));
     const int    iconTextGap  = std::max(6, static_cast<int>(std::round(9.0 * scale)));
@@ -1115,6 +1296,7 @@ SP<Render::ITexture> CWorkspaceLabels::getLabelTexture(const std::vector<PHLWIND
     SP<Render::ITexture> tex = g_pHyprRenderer->createTexture(surf);
     cairo_surface_destroy(surf);
 
-    m_textureCache.emplace(cacheKey, tex);
+    const size_t entryBytes = tex ? static_cast<size_t>(surfW) * static_cast<size_t>(surfH) * 4 : (cacheKey.size() + 64);
+    m_textureCache.put(cacheKey, tex, entryBytes);
     return tex;
 }
