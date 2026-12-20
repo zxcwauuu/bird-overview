@@ -25,16 +25,20 @@ class CHookManager {
     void           setHandle(HANDLE handle) noexcept { m_handle = handle; }
     CFunctionHook* registerFunctionHook(const std::string& name, EHookGroup group, void* targetAddress, void* replacement, bool enableImmediately = false);
     void           registerListener(const std::string& name, Hyprutils::Signal::CHyprSignalListener listener);
+    void           registerCleanup(const std::string& name, std::function<void()> cleanupFn);
 
     bool enableGroup(EHookGroup group);
-    void disableGroup(EHookGroup group);
-    bool isGroupActive(EHookGroup group) const;
+    void disableGroup(EHookGroup group) noexcept;
+    bool disableHook(const std::string& name) noexcept;
+    bool isHookActive(const std::string& name) const noexcept;
+    bool isGroupActive(EHookGroup group) const noexcept;
 
-    bool hasHook(std::string_view name) const;
-    bool hasListener(std::string_view name) const;
+    bool hasHook(std::string_view name) const noexcept;
+    bool hasListener(std::string_view name) const noexcept;
+    bool hasCleanup(std::string_view name) const noexcept;
 
-    void           detachListeners();
-    void           shutdown();
+    void           detachListeners() noexcept;
+    void           shutdown() noexcept;
     CRollbackGuard makeInitGuard() noexcept;
 
   private:

@@ -21,22 +21,51 @@ CFunctionHook* CHookManager::registerFunctionHook(const std::string& name, EHook
     if (!hook)
         throw std::runtime_error("[scrolloverview] Failed creating hook: " + name);
 
-    if (enableImmediately && !hook->hook()) {
-        (void)HyprlandAPI::removeFunctionHook(handle, hook);
-        throw std::runtime_error("[scrolloverview] Failed enabling hook: " + name);
+    bool hookEnabled = false;
+    auto cleanupHook = [&] noexcept {
+        if (hookEnabled) {
+            try {
+                (void)hook->unhook();
+            } catch (...) {
+            }
+            hookEnabled = false;
+        }
+        try {
+            (void)HyprlandAPI::removeFunctionHook(handle, hook);
+        } catch (...) {
+        }
+    };
+
+    if (enableImmediately) {
+        bool enabled = false;
+        try {
+            enabled = hook->hook();
+        } catch (...) {
+            cleanupHook();
+            throw;
+        }
+        if (!enabled) {
+            cleanupHook();
+            throw std::runtime_error("[scrolloverview] Failed enabling hook: " + name);
+        }
+        hookEnabled = true;
     }
 
-    const bool registered = m_registry.registerHook(
-        name, group,
-        [hook] { return hook->hook(); },
-        [hook] { (void)hook->unhook(); },
-        [handle, hook] { (void)HyprlandAPI::removeFunctionHook(handle, hook); },
-        enableImmediately);
+    bool registered = false;
+    try {
+        registered = m_registry.registerHook(
+            name, group,
+            [hook] { return hook->hook(); },
+            [hook] { (void)hook->unhook(); },
+            [handle, hook] { (void)HyprlandAPI::removeFunctionHook(handle, hook); },
+            enableImmediately);
+    } catch (...) {
+        cleanupHook();
+        throw;
+    }
 
     if (!registered) {
-        if (enableImmediately)
-            (void)hook->unhook();
-        (void)HyprlandAPI::removeFunctionHook(handle, hook);
+        cleanupHook();
         throw std::runtime_error("[scrolloverview] Duplicate hook registration: " + name);
     }
 
@@ -57,31 +86,53 @@ void CHookManager::registerListener(const std::string& name, Hyprutils::Signal::
     }
 }
 
+void CHookManager::registerCleanup(const std::string& name, std::function<void()> cleanupFn) {
+    if (name.empty())
+        throw std::runtime_error("[scrolloverview] Cleanup name must not be empty");
+    if (m_registry.hasCleanup(name))
+        throw std::runtime_error("[scrolloverview] Duplicate cleanup registration: " + name);
+
+    if (!m_registry.registerCleanup(name, std::move(cleanupFn)))
+        throw std::runtime_error("[scrolloverview] Duplicate cleanup registration: " + name);
+}
+
 bool CHookManager::enableGroup(EHookGroup group) {
     return m_registry.enableGroup(group);
 }
 
-void CHookManager::disableGroup(EHookGroup group) {
+void CHookManager::disableGroup(EHookGroup group) noexcept {
     m_registry.disableGroup(group);
 }
 
-bool CHookManager::isGroupActive(EHookGroup group) const {
+bool CHookManager::disableHook(const std::string& name) noexcept {
+    return m_registry.disableHook(name);
+}
+
+bool CHookManager::isHookActive(const std::string& name) const noexcept {
+    return m_registry.isHookActive(name);
+}
+
+bool CHookManager::isGroupActive(EHookGroup group) const noexcept {
     return m_registry.isGroupActive(group);
 }
 
-bool CHookManager::hasHook(std::string_view name) const {
+bool CHookManager::hasHook(std::string_view name) const noexcept {
     return m_registry.hasHook(name);
 }
 
-bool CHookManager::hasListener(std::string_view name) const {
+bool CHookManager::hasListener(std::string_view name) const noexcept {
     return m_registry.hasListener(name);
 }
 
-void CHookManager::detachListeners() {
+bool CHookManager::hasCleanup(std::string_view name) const noexcept {
+    return m_registry.hasCleanup(name);
+}
+
+void CHookManager::detachListeners() noexcept {
     m_registry.clearListeners();
 }
 
-void CHookManager::shutdown() {
+void CHookManager::shutdown() noexcept {
     m_registry.shutdown();
 }
 

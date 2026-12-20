@@ -278,4 +278,175 @@ TEST_CASE("hooks and listeners can be cleanly re-registered across plugin reload
     CHECK(reg.hasListener("render.pre"));
 }
 
+TEST_CASE("disableHook updates active state and prevents double unhook on shutdown") {
+    int           disables  = 0;
+    int           destroys  = 0;
+    int           otherDis  = 0;
+    CHookRegistry reg;
+
+    CHECK(reg.registerHook("changeWorkspace", EHookGroup::Persistent, nullptr, [&] { ++disables; }, [&] { ++destroys; }, true));
+    CHECK(reg.registerHook("renderRect", EHookGroup::Persistent, nullptr, [&] { ++otherDis; }, nullptr, true));
+    CHECK(reg.registerHook("inactiveHook", EHookGroup::OverviewActive, nullptr, [&] { ++disables; }, nullptr, false));
+
+    CHECK(reg.isHookActive("changeWorkspace"));
+    CHECK(reg.isHookActive("renderRect"));
+    CHECK(!reg.isHookActive("inactiveHook"));
+    CHECK(!reg.isHookActive("missing"));
+
+    CHECK(!reg.disableHook("missing"));
+    CHECK(!reg.disableHook("inactiveHook"));
+
+    CHECK(reg.disableHook("changeWorkspace"));
+    CHECK(!reg.isHookActive("changeWorkspace"));
+    CHECK(!reg.isGroupActive(EHookGroup::Persistent));
+    CHECK_EQ(disables, 1);
+
+    // Repeating disableHook must be a no-op.
+    CHECK(!reg.disableHook("changeWorkspace"));
+    CHECK_EQ(disables, 1);
+
+    // Shutdown must destroy changeWorkspace without disabling it a second time,
+    // while still disabling renderRect once.
+    reg.shutdown();
+    CHECK_EQ(disables, 1);
+    CHECK_EQ(otherDis, 1);
+    CHECK_EQ(destroys, 1);
+    CHECK(!reg.isHookActive("changeWorkspace"));
+    CHECK(!reg.isHookActive("renderRect"));
+}
+
+TEST_CASE("throwing disableFn during enableGroup rollback and disableGroup still cleans up remaining hooks") {
+    std::vector<std::string> events;
+    CHookRegistry            reg;
+
+    CHECK(reg.registerHook(
+        "a", EHookGroup::OverviewActive,
+        [&] {
+            events.push_back("enable:a");
+            return true;
+        },
+        [&] { events.push_back("disable:a"); },
+        nullptr));
+    CHECK(reg.registerHook(
+        "b", EHookGroup::OverviewActive,
+        [&] {
+            events.push_back("enable:b");
+            return true;
+        },
+        [&] {
+            events.push_back("disable:b");
+            throw std::runtime_error("disable boom");
+        },
+        nullptr));
+    CHECK(reg.registerHook(
+        "c", EHookGroup::OverviewActive,
+        [&] {
+            events.push_back("enable:c");
+            return false;
+        },
+        [&] { events.push_back("disable:c"); },
+        nullptr));
+
+    CHECK(!reg.enableGroup(EHookGroup::OverviewActive));
+    CHECK(!reg.isHookActive("a"));
+    CHECK(!reg.isHookActive("b"));
+    CHECK(!reg.isHookActive("c"));
+    const std::vector<std::string> rollbackExpected = {
+        "enable:a", "enable:b", "enable:c", "disable:b", "disable:a",
+    };
+    CHECK(events == rollbackExpected);
+
+    events.clear();
+    CHECK(reg.registerHook("d", EHookGroup::NativeDrag, nullptr, [&] { events.push_back("disable:d"); }, nullptr, true));
+    CHECK(reg.registerHook(
+        "e", EHookGroup::NativeDrag, nullptr,
+        [&] {
+            events.push_back("disable:e");
+            throw 42;
+        },
+        nullptr, true));
+    reg.disableGroup(EHookGroup::NativeDrag);
+    CHECK(!reg.isHookActive("d"));
+    CHECK(!reg.isHookActive("e"));
+    const std::vector<std::string> groupExpected = {"disable:e", "disable:d"};
+    CHECK(events == groupExpected);
+
+    events.clear();
+    CHECK(reg.registerHook(
+        "f", EHookGroup::Persistent, nullptr,
+        [&] {
+            events.push_back("disable:f");
+            throw std::runtime_error("single disable boom");
+        },
+        nullptr, true));
+    CHECK(reg.disableHook("f"));
+    CHECK(!reg.isHookActive("f"));
+    CHECK(events == std::vector<std::string>{"disable:f"});
+}
+
+TEST_CASE("partial-init rollback runs registered cleanup callbacks in reverse order and swallows exceptions") {
+    std::vector<std::string> events;
+    int                      rejectedDestroyed = 0;
+
+    {
+        CHookRegistry reg;
+        CHECK(!reg.registerCleanup("", [&] { ++rejectedDestroyed; }));
+        CHECK(reg.registerCleanup("dup", [&] { events.push_back("dup"); }));
+        CHECK(!reg.registerCleanup("dup", [&] { ++rejectedDestroyed; }));
+        CHECK(reg.hasCleanup("dup"));
+        CHECK(!reg.hasCleanup("missing"));
+        CHECK_EQ(reg.cleanupCount(), size_t{1});
+        CHECK_EQ(rejectedDestroyed, 0);
+
+        events.clear();
+        reg.clearCleanups();
+        reg.clearCleanups();
+        CHECK_EQ(reg.cleanupCount(), size_t{0});
+        CHECK(events == std::vector<std::string>{"dup"});
+    }
+
+    events.clear();
+    {
+        CHookRegistry reg;
+        {
+            CRollbackGuard guard(reg);
+            CHECK(reg.registerCleanup("resetHookPointers", [&] { events.push_back("cleanup:resetHookPointers"); }));
+            CHECK(reg.registerCleanup("cleanupDecorationRenderer", [&] {
+                events.push_back("cleanup:cleanupDecorationRenderer");
+                throw std::runtime_error("cleanup boom");
+            }));
+            CHECK(reg.registerCleanup("workspaceLabels.shutdown", [&] { events.push_back("cleanup:workspaceLabels.shutdown"); }));
+            CHECK(reg.registerHook(
+                "changeWorkspace", EHookGroup::Persistent, nullptr,
+                [&] {
+                    events.push_back("disable:changeWorkspace");
+                    throw std::runtime_error("disable boom");
+                },
+                [&] {
+                    events.push_back("destroy:changeWorkspace");
+                    throw std::runtime_error("destroy boom");
+                },
+                true));
+            CHECK(reg.registerListener("render.pre", [&] {
+                events.push_back("reset:render.pre");
+                throw std::runtime_error("reset boom");
+            }));
+        }
+
+        CHECK_EQ(reg.hookCount(), size_t{0});
+        CHECK_EQ(reg.listenerCount(), size_t{0});
+        CHECK_EQ(reg.cleanupCount(), size_t{0});
+    }
+
+    const std::vector<std::string> expected = {
+        "reset:render.pre",
+        "disable:changeWorkspace",
+        "destroy:changeWorkspace",
+        "cleanup:workspaceLabels.shutdown",
+        "cleanup:cleanupDecorationRenderer",
+        "cleanup:resetHookPointers",
+    };
+    CHECK(events == expected);
+}
+
 RUN_TEST_SUITE("HookManager Core Tests")

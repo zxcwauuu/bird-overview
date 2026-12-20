@@ -627,6 +627,18 @@ static Hyprlang::CParseResult overviewGestureKeyword(const char* LHS, const char
     return result;
 }
 
+static void resetScrollHookPointers() noexcept {
+    g_pScrollRenderWorkspaceHook = nullptr;
+    g_pScrollAddDamageHookA      = nullptr;
+    g_pScrollAddDamageHookB      = nullptr;
+    g_pScrollDamageSurfaceHook   = nullptr;
+    g_pScrollScheduleFrameHook   = nullptr;
+    g_pScrollSendFrameEventsHook = nullptr;
+    g_pScrollSurfaceFrameHook    = nullptr;
+    g_pScrollMoveMouseHook       = nullptr;
+    g_pScrollChangeWorkspaceHook = nullptr;
+}
+
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     SCROLLOVERVIEW_HANDLE = handle;
 
@@ -638,9 +650,34 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[he] Version mismatch");
     }
 
+    g_unloading                      = false;
+    g_scrollMoveMouseHookUnavailable = false;
+    g_scrollMoveMouseHookWarned      = false;
+    g_registeredGestures.clear();
+
     auto& hookMgr = ScrollOverview::Hooks::manager();
     hookMgr.setHandle(handle);
-    auto initGuard = hookMgr.makeInitGuard();
+    auto initGuard        = hookMgr.makeInitGuard();
+    bool initCommitted    = false;
+    auto initCleanupGuard = Hyprutils::Utils::CScopeGuard([&] {
+        if (initCommitted)
+            return;
+        try {
+            ScrollOverview::Floors::shutdown();
+        } catch (...) {
+        }
+        try {
+            CWorkspaceLabels::shutdown();
+        } catch (...) {
+        }
+        hookMgr.shutdown();
+        try {
+            OverviewWindow::cleanupDecorationRenderer();
+        } catch (...) {
+        }
+        resetScrollHookPointers();
+        g_registeredGestures.clear();
+    });
 
     OverviewWindow::initDecorationRenderer();
 
@@ -740,6 +777,15 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     ScrollOverview::Config::registerConfig();
     ScrollOverview::Floors::init();
 
+    CWorkspaceLabels::attachEventLoop([] {
+        const auto overviews = scrollOverviews();
+        for (const auto& overview : overviews) {
+            if (overview)
+                overview->damage();
+        }
+    });
+
+    initCommitted = true;
     initGuard.commit();
     return {"scrolloverview", "A plugin for an overview", "Vaxry, yayuuu, zxcwauuu", SCROLLOVERVIEW_VERSION};
 }
@@ -751,22 +797,13 @@ APICALL EXPORT void PLUGIN_EXIT() {
     auto& hookMgr = ScrollOverview::Hooks::manager();
     ScrollOverview::Floors::shutdown();
     hookMgr.detachListeners();
-    if (g_pScrollChangeWorkspaceHook)
-        g_pScrollChangeWorkspaceHook->unhook();
+    hookMgr.disableHook("changeWorkspace");
     clearScrollOverviews();
     disableScrollOverviewHooks();
     CWorkspaceLabels::shutdown();
     hookMgr.shutdown();
     OverviewWindow::cleanupDecorationRenderer();
-    g_pScrollRenderWorkspaceHook = nullptr;
-    g_pScrollAddDamageHookA      = nullptr;
-    g_pScrollAddDamageHookB      = nullptr;
-    g_pScrollDamageSurfaceHook   = nullptr;
-    g_pScrollScheduleFrameHook   = nullptr;
-    g_pScrollSendFrameEventsHook = nullptr;
-    g_pScrollSurfaceFrameHook    = nullptr;
-    g_pScrollMoveMouseHook       = nullptr;
-    g_pScrollChangeWorkspaceHook = nullptr;
+    resetScrollHookPointers();
 
     if (g_pTrackpadGestures) {
         for (const auto& g : g_registeredGestures)

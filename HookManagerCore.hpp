@@ -54,8 +54,24 @@ class CHookRegistry {
         return true;
     }
 
+    bool registerCleanup(std::string name, std::function<void()> cleanupFn) {
+        if (name.empty() || hasCleanup(name))
+            return false;
+
+        m_cleanups.push_back(SCleanupEntry{
+            .name      = std::move(name),
+            .cleanupFn = std::move(cleanupFn),
+        });
+        return true;
+    }
+
     bool enableGroup(EHookGroup group) {
         std::vector<size_t> enabledThisCall;
+        try {
+            enabledThisCall.reserve(m_hooks.size());
+        } catch (...) {
+            return false;
+        }
 
         for (size_t i = 0; i < m_hooks.size(); ++i) {
             auto& entry = m_hooks[i];
@@ -82,14 +98,34 @@ class CHookRegistry {
         return true;
     }
 
-    void disableGroup(EHookGroup group) {
+    bool disableHook(const std::string& name) noexcept {
+        for (auto& entry : m_hooks) {
+            if (entry.name == name) {
+                if (!entry.active)
+                    return false;
+                disableEntry(entry);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool isHookActive(const std::string& name) const noexcept {
+        for (const auto& entry : m_hooks) {
+            if (entry.name == name)
+                return entry.active;
+        }
+        return false;
+    }
+
+    void disableGroup(EHookGroup group) noexcept {
         for (auto it = m_hooks.rbegin(); it != m_hooks.rend(); ++it) {
             if (it->group == group && it->active)
                 disableEntry(*it);
         }
     }
 
-    bool isGroupActive(EHookGroup group) const {
+    bool isGroupActive(EHookGroup group) const noexcept {
         bool foundAny = false;
         for (const auto& entry : m_hooks) {
             if (entry.group != group)
@@ -101,7 +137,7 @@ class CHookRegistry {
         return foundAny;
     }
 
-    bool hasHook(std::string_view name) const {
+    bool hasHook(std::string_view name) const noexcept {
         for (const auto& entry : m_hooks) {
             if (entry.name == name)
                 return true;
@@ -109,8 +145,16 @@ class CHookRegistry {
         return false;
     }
 
-    bool hasListener(std::string_view name) const {
+    bool hasListener(std::string_view name) const noexcept {
         for (const auto& entry : m_listeners) {
+            if (entry.name == name)
+                return true;
+        }
+        return false;
+    }
+
+    bool hasCleanup(std::string_view name) const noexcept {
+        for (const auto& entry : m_cleanups) {
             if (entry.name == name)
                 return true;
         }
@@ -125,7 +169,11 @@ class CHookRegistry {
         return m_listeners.size();
     }
 
-    void clearListeners() {
+    size_t cleanupCount() const noexcept {
+        return m_cleanups.size();
+    }
+
+    void clearListeners() noexcept {
         auto listeners = std::move(m_listeners);
         m_listeners.clear();
 
@@ -139,7 +187,7 @@ class CHookRegistry {
         }
     }
 
-    void clearHooks() {
+    void clearHooks() noexcept {
         auto hooks = std::move(m_hooks);
         m_hooks.clear();
 
@@ -155,9 +203,24 @@ class CHookRegistry {
         }
     }
 
-    void shutdown() {
+    void clearCleanups() noexcept {
+        auto cleanups = std::move(m_cleanups);
+        m_cleanups.clear();
+
+        for (auto it = cleanups.rbegin(); it != cleanups.rend(); ++it) {
+            if (!it->cleanupFn)
+                continue;
+            try {
+                it->cleanupFn();
+            } catch (...) {
+            }
+        }
+    }
+
+    void shutdown() noexcept {
         clearListeners();
         clearHooks();
+        clearCleanups();
     }
 
   private:
@@ -175,6 +238,11 @@ class CHookRegistry {
         std::function<void()> resetFn;
     };
 
+    struct SCleanupEntry {
+        std::string           name;
+        std::function<void()> cleanupFn;
+    };
+
     static void disableEntry(SHookEntry& entry) noexcept {
         if (!entry.active)
             return;
@@ -190,12 +258,13 @@ class CHookRegistry {
 
     std::vector<SHookEntry>     m_hooks;
     std::vector<SListenerEntry> m_listeners;
+    std::vector<SCleanupEntry>  m_cleanups;
 };
 
 class CRollbackGuard {
   public:
     explicit CRollbackGuard(CHookRegistry& registry) noexcept : m_registry(&registry) {}
-    ~CRollbackGuard() {
+    ~CRollbackGuard() noexcept {
         if (!m_committed && m_registry)
             m_registry->shutdown();
     }
