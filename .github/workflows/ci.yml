@@ -5,10 +5,13 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
 
 jobs:
   tests:
-    name: Standalone C++23 regression tests
+    name: C++23 unit tests (Release + ASan/UBSan)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -16,21 +19,52 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++-14
+          sudo apt-get install -y --no-install-recommends g++-14 pkg-config liblua5.4-dev
 
-      - name: Run regression tests
+      - name: Run unit tests
         env:
           CXX: g++-14
         run: bash tests/run_tests.sh
 
-      - name: Run regression tests (ASan/UBSan)
+      - name: Run unit tests (ASan/UBSan)
         env:
           CXX: g++-14
         run: bash tests/run_tests.sh --sanitize
 
+  tests-tsan:
+    name: C++23 unit tests (TSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-14 pkg-config liblua5.4-dev
+
+      - name: Run unit tests (TSan)
+        env:
+          CXX: g++-14
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: setarch "$(uname -m)" -R bash tests/run_tests.sh --tsan
+
   build-nix:
-    name: Build plugin (Make, CMake, Meson via Nix flake)
+    name: Build (${{ matrix.label }} — Make, CMake, Meson)
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: hyprland-v0.57.2
+            hyprland_ref: github:hyprwm/Hyprland/v0.57.2
+            experimental: false
+          - label: hyprland-v0.57.0
+            hyprland_ref: github:hyprwm/Hyprland/v0.57.0
+            experimental: true
+          - label: hyprland-main
+            hyprland_ref: github:hyprwm/Hyprland
+            experimental: true
     steps:
       - uses: actions/checkout@v4
 
@@ -44,11 +78,11 @@ jobs:
           name: hyprland
 
       - name: Build default package (Make)
-        run: nix build --print-build-logs
+        run: nix build --no-write-lock-file --override-input hyprland "${{ matrix.hyprland_ref }}" --print-build-logs
 
       - name: Verify CMake and Meson builds
         run: |
-          nix develop --command bash -euo pipefail -c '
+          nix develop --no-write-lock-file --override-input hyprland "${{ matrix.hyprland_ref }}" --command bash -euo pipefail -c '
             cmake -B /tmp/build-cmake -DCMAKE_BUILD_TYPE=Release
             cmake --build /tmp/build-cmake -j
             meson setup /tmp/build-meson --buildtype=release

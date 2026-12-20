@@ -1,11 +1,13 @@
 [repository]
 name = "bird-overview"
 authors = ["Vaxry", "yayuuu", "zxcwauuu"]
-# commit_pins intentionally omitted: the upstream pins reference commits of
-# yayuuu/hyprland-scroll-overview that do not exist in this repository's history.
-# Without pins hyprpm builds the checked-out branch against the installed Hyprland.
-# To pin releases, add entries of the form:
-#   ["<Hyprland commit>", "<commit of this repository that builds against it>"],
+# commit_pins intentionally omitted while main is under active development:
+# pre-fork upstream pins from yayuuu/hyprland-scroll-overview target Hyprland
+# v0.54-v0.56 and predate bird-overview features. Without pins, hyprpm builds
+# the checked-out branch against the installed Hyprland.
+#
+# Only add commit_pins entries for empirically built and verified pairs:
+#   ["<verified_hyprland_commit>", "<verified_bird_overview_commit>"]
 # commit_pins = [
 # ]
 
