@@ -1,10 +1,10 @@
-`hl.plugin.scrolloverview.configure(options)` accepts a table of the ScrollOverview
+`hl.plugin.scrolloverview.configure(options)` (Lua configuration) accepts a table of the ScrollOverview
 properties listed in [Basic configuration](Basic-configuration.md). Without `output`, it is shorthand for
 `hl.config({ plugin = { scrolloverview = options } })` and keeps the same global
 configuration behavior. You can use either form for global settings.
 
-With `output`, it stores overrides for that monitor. This is useful when two
-landscape monitors should use different overview layouts:
+With `output`, it stores overrides for that monitor. This is useful when different
+monitors should use different overview layouts, scales, labels, or floor settings:
 
 ```lua
 -- Global settings inherited by all monitors.
@@ -12,26 +12,29 @@ hl.plugin.scrolloverview.configure({
     layout = "auto",
     scale = 0.5,
     workspace_gap = 100,
+    workspace_labels = true,
+    floors = { enabled = true, stride = 10 },
     shadow = { enabled = true, range = 50 },
 })
 
 -- Only these fields differ on DP-1.
 hl.plugin.scrolloverview.configure({
     output = "DP-1",
+    floors = { enabled = false },
     layout = "vertical",
     input = { scrolling_mode = 2 },
 })
 
--- HDMI-A-2 still inherits workspace_gap and shadow.range from global settings.
+-- HDMI-A-2 still inherits workspace_gap, floors, and shadow.range from global settings.
 hl.plugin.scrolloverview.configure({
     output = "HDMI-A-2",
-    layout = "horizontal",
     scale = 0.4,
+    workspace_labels = false,
     shadow = { enabled = false },
 })
 
 hl.bind("SUPER + g", function()
-    overview.overview("toggle all")
+    hl.plugin.scrolloverview.overview("toggle all")
 end)
 ```
 
@@ -40,15 +43,15 @@ end)
   wildcards, or monitor-description selectors. A monitor may be disconnected when
   its settings are configured; its overrides apply when it is connected.
 - Every overview property except `submap_name` can be overridden, including
-  individual `input` and `shadow` fields. Hyprland options outside ScrollOverview
-  remain global.
+  `workspace_labels` and individual `floors`, `input`, and `shadow` fields.
+  Hyprland options outside ScrollOverview remain global.
 - Missing fields inherit the current global value.
 - Repeated calls for the same output merge fields - the last supplied value for a
   field wins. An empty subtable leaves previous overrides unchanged.
 - On config reload, monitor overrides are cleared and rebuilt from the config.
   Remove an override and reload to return that field to its global setting.
 - Monitor-specific values use Hyprland's value parsers and the option ranges
-  listed below. Unknown fields or invalid values reject the entire monitor-specific
+  listed in [Basic configuration](Basic-configuration.md). Unknown fields or invalid values reject the entire monitor-specific
   call without applying any of its changes.
 - These settings are used for keybinds, gestures, and overviews opened during
   window dragging. `cross_monitor_drag` is read from the monitor where the drag
@@ -60,3 +63,5 @@ end)
 
 `output` is a selector for `configure()` only. Putting it inside
 `hl.config({ plugin = { scrolloverview = ... } })` does not create a monitor rule.
+
+[Back to Advanced configuration](Advanced-configuration.md)

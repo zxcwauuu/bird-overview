@@ -1,4 +1,6 @@
-Welcome to the ScrollOverview documentation. This wiki covers everything you need to install the plugin, configure its appearance and behavior, and integrate it with your Hyprland workflow. Start with the installation and basic configuration guides, then learn how to adapt ScrollOverview to your workflow and expand it further with Lua.
+Welcome to the ScrollOverview documentation. This wiki covers installing the plugin, configuring its appearance and behavior in both Hyprlang (`hyprland.conf`) and Lua (`hyprland.lua`), and using 2D floors, workspace labels, and Alt+Tab hold mode.
+
+ScrollOverview is a fork of [yayuuu/hyprland-scroll-overview](https://github.com/yayuuu/hyprland-scroll-overview), extending its niri-style scrollable overview with 2D floors, built-in Alt+Tab hold switching, and workspace application labels.
 
 - [Installation](Installation.md)
 - [Configuration](Configuration.md)

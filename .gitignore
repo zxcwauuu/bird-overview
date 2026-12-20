@@ -1,7 +1,10 @@
 build/
+builddir/
 .build/
 .cache/
-scrolloverview.so
+*.so
+*.o
+compile_commands.json
 
 # Nix
 result/

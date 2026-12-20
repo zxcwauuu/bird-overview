@@ -1,6 +1,7 @@
-Lua makes it possible to use ScrollOverview far beyond its default behavior. By combining the plugin's runtime configuration and dispatchers with Hyprland events, keybinds, and custom logic, you can build workflows tailored to the way you use your desktop or extend the plugin with entirely new interactions. The examples below are practical starting points that can be used as-is or adapted to your own configuration.
+ScrollOverview supports both Hyprlang and Lua configurations, while Hyprland's Lua runtime also lets you combine the plugin's runtime configuration and dispatchers with Hyprland events, keybinds, and custom logic.
 
-- [Per-monitor configuration](Per-monitor-configuration.md) — apply different overview settings for each monitor
-- [Dynamic workspaces](Dynamic-workspaces.md) — create a new workspace by scrolling past the last populated workspace
-- [ALT + Tab overview](ALT-Tab-overview.md) — use ScrollOverview as a visual window switcher
-- [Toggle scroll direction](Toggle-scroll-direction.md) — temporarily change the scrolling mode while holding Shift
+- [Wallpaper layers](Wallpaper-layers.md) — how wallpaper and background widget layer-shell surfaces are detected across shells
+- [Per-monitor configuration](Per-monitor-configuration.md) — apply different overview, label, or floor settings per monitor (Lua `configure()`)
+- [ALT + Tab overview](ALT-Tab-overview.md) — built-in `overview alttab` hold mode (Hyprlang & Lua) and an optional Lua column-cycling recipe
+- [Dynamic workspaces](Dynamic-workspaces.md) — create a new workspace by scrolling past the last populated workspace (Lua recipe)
+- [Toggle scroll direction](Toggle-scroll-direction.md) — temporarily change the scrolling mode while holding Shift (Lua recipe)

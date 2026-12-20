@@ -18,7 +18,11 @@ add_project_arguments(
   ],
   language: 'cpp')
 
-globber = run_command('find', '.', '-name', '*.cpp', check: true)
+if cpp_compiler.has_argument('-fno-gnu-unique')
+  add_project_arguments(['-fno-gnu-unique'], language: 'cpp')
+endif
+
+globber = run_command('find', '.', '-maxdepth', '1', '-name', '*.cpp', check: true)
 src = globber.stdout().strip().split('\n')
 
 version_header = custom_target(
@@ -42,6 +46,7 @@ shared_module(meson.project_name(), src + [version_header],
     dependency('pixman-1'),
     dependency('libdrm'),
     dependency('pangocairo'),
+    dependency('librsvg-2.0'),
     dependency('libinput'),
     dependency('libudev'),
     dependency('lua5.4', 'lua', version: '>=5.4'),

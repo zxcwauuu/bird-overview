@@ -8,6 +8,7 @@
 #include <hyprland/src/helpers/signal/Signal.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/helpers/time/Time.hpp>
+#include <hyprland/src/input/Keys.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/render/Framebuffer.hpp>
 #include <hyprland/src/render/types.hpp>
@@ -19,6 +20,7 @@
 #include "Config.hpp"
 #include "DropIndicator.hpp"
 #include "IOverview.hpp"
+#include "WorkspaceLabels.hpp"
 
 class CMonitor;
 struct wl_event_source;
@@ -54,6 +56,10 @@ class CScrollOverview : public IOverview {
     void         selectHoveredWorkspace() override;
     bool         moveSelection(const std::string& direction) override;
     bool         windowDispatcherAction(const std::string& action) override;
+    bool         focusWorkspaceInOverview(PHLWORKSPACE workspace) override;
+    void         setAltTabMode(bool enabled) override;
+    void         altTabStepHorizontal(bool forward = true) override;
+    void         altTabStepFloor(bool forward = true) override;
 
     void         fullRender() override;
     bool         adoptNativeWindowDrag(PHLWINDOW expectedWindow = {});
@@ -86,18 +92,24 @@ class CScrollOverview : public IOverview {
     void   renderWidgetLayers(PHLMONITOR monitor, const CBox& workspaceBox, float renderScale, const Time::steady_tp& now, float alpha = 1.F);
     void   updateBackdropBlurCache(PHLMONITOR monitor, int wallpaperMode, const Time::steady_tp& now);
     void   renderBackdropBlurCache(PHLMONITOR monitor);
-    void   renderWorkspaceBackground(PHLMONITOR monitor, size_t workspaceIdx, size_t activeIdx, float workspacePitch, float renderScale, int wallpaperMode, const Time::steady_tp& now);
-    void   renderWorkspaceLive(PHLMONITOR monitor, size_t workspaceIdx, size_t activeIdx, float workspacePitch, float renderScale, int wallpaperMode, const Time::steady_tp& now);
-    bool   hasVisiblePrecomputedBlurWindow(PHLMONITOR monitor, size_t activeIdx, float workspacePitch, float renderScale) const;
+    void   renderWorkspaceBackground(PHLMONITOR monitor, size_t workspaceIdx, size_t activeIdx, const Vector2D& pitch2D, float renderScale, int wallpaperMode, const Time::steady_tp& now);
+    void   renderWorkspaceLive(PHLMONITOR monitor, size_t workspaceIdx, size_t activeIdx, const Vector2D& pitch2D, float renderScale, int wallpaperMode, const Time::steady_tp& now);
+    void   renderWorkspaceLabels(PHLMONITOR monitor, size_t activeIdx, const Vector2D& pitch2D, float renderScale);
+    void   renderFloorRowLabels(PHLMONITOR monitor, size_t activeIdx, const Vector2D& pitch2D, float renderScale);
+    bool   hasVisiblePrecomputedBlurWindow(PHLMONITOR monitor, size_t activeIdx, const Vector2D& pitch2D, float renderScale) const;
     void   renderWindowLive(PHLMONITOR monitor, PHLWINDOW window, const CBox& windowBox, float renderScale, const Time::steady_tp& now, const CBox* workspaceBox = nullptr,
                              bool dragged = false);
-    void   renderDraggedWindow(PHLMONITOR monitor, size_t activeIdx, float workspacePitch, float renderScale, const Time::steady_tp& now);
+    void   renderDraggedWindow(PHLMONITOR monitor, size_t activeIdx, const Vector2D& pitch2D, float renderScale, const Time::steady_tp& now);
     void   renderPinnedFloatingWindows(PHLMONITOR monitor, float overviewScale, const Time::steady_tp& now);
+    bool   isFloorsMode() const;
+    void   selectViewportWorkspaceIndex(size_t targetIdx);
     void   moveViewportWorkspace(bool up);
+    void   moveViewportHorizontal(bool right);
+    void   moveViewportFloor(bool down);
     void   trackpadSwipeLayout(const PHLWORKSPACE target, const double delta);
-    void   trackpadSwipeWorkspace(const double delta);
+    void   trackpadSwipeWorkspace(const Vector2D& delta, bool stop);
     void   finishWorkspaceScrollFollow();
-    double trackpadWorkspaceScrollOffset(PHLMONITOR monitor, float renderScale);
+    Vector2D trackpadWorkspaceScrollOffset(PHLMONITOR monitor, float renderScale);
     bool   scrollStepAllowed(uint32_t timeMs);
     bool   selectOverviewWindow(PHLWINDOW window, size_t workspaceIdx, bool syncFocus = false);
     bool   selectWindowAtOverviewCursor(bool syncFocus = false);
@@ -108,8 +120,8 @@ class CScrollOverview : public IOverview {
     size_t dragWorkspaceIndex(PHLWINDOW window) const;
     void   updateWorkspaceOverflow();
     CBox   workspaceOverviewVisibleBox(size_t workspaceIdx, const CBox& workspaceBox, float renderScale, PHLMONITOR monitor) const;
-    float      workspaceOverviewOffset(size_t workspaceIdx, size_t activeIdx, float workspacePitch) const;
-    float      workspaceOverviewLogicalOffset(size_t workspaceIdx, size_t activeIdx, float workspacePitch) const;
+    Vector2D   workspaceOverviewOffset(size_t workspaceIdx, size_t activeIdx, const Vector2D& pitch2D) const;
+    Vector2D   workspaceOverviewLogicalOffset(size_t workspaceIdx, size_t activeIdx, const Vector2D& pitch2D) const;
     float      workspaceOverviewAlpha(size_t workspaceIdx) const;
     PHLWINDOW windowAtOverviewPoint(const Vector2D& point, size_t* workspaceIdx = nullptr) const;
     PHLWINDOW windowAtOverviewCursor(size_t* workspaceIdx = nullptr);
@@ -193,15 +205,24 @@ class CScrollOverview : public IOverview {
         float                     overflowRight  = 0.F;
         float                     overflowTop    = 0.F;
         float                     overflowBottom = 0.F;
+        int                       floor          = 1;
+        int                       floorRow       = 0;
+        int                       floorCol       = 0;
+    };
+
+    struct SFloorRow {
+        int                 floor = 1;
+        std::vector<size_t> imageIndices;
+        size_t              anchorCol = 0;
     };
 
     struct SWorkspaceInsertTransition {
-        bool                             active              = false;
-        std::string                            transitionWorkspaceKey = "";
-        bool                             transitionFadeIn   = true;
-        std::unordered_map<std::string, float> oldRelativeOffsets;
-        std::unordered_map<std::string, float> newRelativeOffsets;
-        float                            transitionOldRelativeOffset = 0.F;
+        bool                                      active                      = false;
+        std::string                               transitionWorkspaceKey      = "";
+        bool                                      transitionFadeIn            = true;
+        std::unordered_map<std::string, Vector2D> oldRelativeOffsets;
+        std::unordered_map<std::string, Vector2D> newRelativeOffsets;
+        Vector2D                                  transitionOldRelativeOffset = {};
     };
 
     Vector2D                         lastMousePosLocal = Vector2D{}; // monitor-local pixel space
@@ -247,6 +268,8 @@ class CScrollOverview : public IOverview {
     bool                             inputFramePending = false;
     bool                             sendingOverviewFrameCallbacks = false;
     bool                             usesSubmapKeybinds = false;
+    bool                             altTabMode         = false;
+    Input::ModifierMask              altTabHoldMod      = Input::HL_MODIFIER_ALT;
     bool                             submapActive = false;
     uint32_t                         submapMouseClickButton = 0;
     std::string                      submapName;
@@ -258,6 +281,8 @@ class CScrollOverview : public IOverview {
     int                              previousFollowMouse = 0;
 
     std::vector<SP<SWorkspaceImage>> images;
+    std::vector<SFloorRow>           floorRows;
+    CWorkspaceLabels                 workspaceLabels;
     std::vector<PHLWINDOWREF>        pinnedFloatingWindows;
     // Selectors distinguish numbered, named, and special workspace identities.
     std::unordered_map<std::string, PHLWINDOWREF> rememberedSelection;
@@ -320,6 +345,7 @@ class CScrollOverview : public IOverview {
     CHyprSignalListener             windowActiveHook;
     CHyprSignalListener             windowFullscreenHook;
     CHyprSignalListener             keyboardKeyHook;
+    CHyprSignalListener             altTabKeyboardKeyHook;
     CHyprSignalListener                                dragKeyboardKeyHook;
     CHyprSignalListener             workspaceCreatedHook;
     CHyprSignalListener             workspaceRemovedHook;
@@ -328,11 +354,11 @@ class CScrollOverview : public IOverview {
 
     uint32_t                         lastScrollStepTimeMs = 0;      // event time of the last discrete scroll step, for scroll_event_delay throttling
 
-    double                           trackpadScrollAccum          = 0.0;
+    Vector2D                         trackpadScrollAccum          = {};
     bool                             trackpadWorkspaceFollowing   = false;
     bool                             trackpadTapeFollowing        = false;
     bool                             trackpadGestureSettlePending = false;
-    double                           trackpadGestureSettleOffset  = 0.0;
+    Vector2D                         trackpadGestureSettleOffset  = {};
 
     friend class CScrollOverviewPassElement;
     friend void removeOverview(IOverview* overview);

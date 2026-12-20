@@ -1,8 +1,60 @@
-ScrollOverview can act as a visual `ALT + Tab` switcher. Pressing `ALT + Tab` opens a compact horizontal overview and uses the plugin's `navigate("right")` dispatcher to advance to the next column. Navigation stays on the monitor where the overview was opened and skips windows that are both pinned and floating.
+ScrollOverview includes a built-in **Alt+Tab hold-to-cycle mode** (`overview alttab`, `alttab_prev`, `alttab_floor`, `alttab_floor_prev`) that works out of the box in both Hyprlang and Lua configurations, with or without [2D floors](Floors.md). If you prefer cycling column-by-column inside workspaces via Lua, an optional custom Lua module is also included below.
 
-The dispatcher does not wrap at the end. The module therefore compares the active workspace and window before and after moving right. If neither changes, the selection is already at the last column on that monitor, so it navigates left until it reaches the first workspace and its first column.
+## Built-in hold mode (`alttab*`)
 
-Create `~/.config/hypr/scripts/alttab.lua` with the following module:
+Bind your preferred modifier + key combinations to `overview` with `alttab`, `alttab_prev`, `alttab_floor`, or `alttab_floor_prev` (append `all` to open on every monitor, or `<monitor>` to target a specific monitor):
+
+### Hyprlang
+
+```ini
+# ~/.config/hypr/hyprland.conf
+bind = ALT, TAB, scrolloverview:overview, alttab all
+bind = ALT SHIFT, TAB, scrolloverview:overview, alttab_prev all
+bind = ALT, grave, scrolloverview:overview, alttab_floor all
+bind = ALT SHIFT, grave, scrolloverview:overview, alttab_floor_prev all
+```
+
+### Lua
+
+```lua
+-- ~/.config/hypr/hyprland.lua
+hl.bind("ALT + TAB", function()
+    hl.plugin.scrolloverview.overview("alttab all")
+end)
+hl.bind("ALT + SHIFT + TAB", function()
+    hl.plugin.scrolloverview.overview("alttab_prev all")
+end)
+hl.bind("ALT + grave", function()
+    hl.plugin.scrolloverview.overview("alttab_floor all")
+end)
+hl.bind("ALT + SHIFT + grave", function()
+    hl.plugin.scrolloverview.overview("alttab_floor_prev all")
+end)
+```
+
+### Actions
+
+| action | description |
+| --- | --- |
+| `alttab [monitor\|all]` | open hold mode on first press; step forward across workspaces (with wrap-around) while open |
+| `alttab_prev [monitor\|all]` | open hold mode on first press; step backward across workspaces (with wrap-around) while open |
+| `alttab_floor [monitor\|all]` | open hold mode on first press; step downward across floors (with wrap-around) while open |
+| `alttab_floor_prev [monitor\|all]` | open hold mode on first press; step upward across floors (with wrap-around) while open |
+
+### How it works
+
+- **First press:** any `alttab*` action opens the overview on the current workspace without jumping away, and auto-detects the currently held modifier (`Alt`, `Super`, or `Ctrl`). You can bind hold mode to `ALT + TAB`, `SUPER + TAB`, or `CTRL + TAB` and it will commit when that modifier is released.
+- **Workspace cycling (`alttab` / `alttab_prev`):** subsequent presses while holding the modifier step forward or backward across workspaces on the current floor (or across all workspaces in 1D mode) and wrap around cleanly at the first and last workspace.
+- **Floor cycling (`alttab_floor` / `alttab_floor_prev`):** when `floors:enabled` is `true` and multiple floor rows are open, steps downward or upward across floors with clean wrap-around (selecting that floor row's anchor slot). In 1D mode (`floors:enabled = false`) or with a single floor row, floor-step actions are a no-op. Because floor stepping uses explicit actions instead of intercepting `Alt + Shift`, there is no conflict with `grp:alt_shift_toggle` layout switching, `ALT + SHIFT + TAB`, or `ALT + SHIFT + 1..0` window-move bindings.
+- **Releasing the held modifier:** closes the overview and focuses the selected workspace/window.
+- **Keyboard layout independence:** modifier release matches both XKB keysyms and Linux evdev keycodes (`Alt`, `Super`, `Ctrl`). On European layouts, `AltGr` (`ISO_Level3_Shift`) is excluded so releasing `AltGr` is never misread as `Alt`.
+
+> [!NOTE]
+> If you define a custom `scrolloverview` [keybind submap](Keybind-submap.md), hold-modifier release is still detected automatically while the submap is active. Mark your `alttab*` binds universal (`bindu` in Hyprlang, e.g. `bindu = ALT, TAB, scrolloverview:overview, alttab all`, or `{ submap_universal = true }` in Lua) or repeat them inside the submap so subsequent presses continue firing while the overview is open.
+
+## Custom Lua column-cycling module (optional)
+
+If you use a Lua configuration with a custom submap, or want `ALT + Tab` to step through individual windows/columns inside workspaces via `navigate("right")` and wrap back to the first column, create `~/.config/hypr/scripts/alttab.lua`:
 
 ```lua
 local M = {}

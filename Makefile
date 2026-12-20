@@ -12,7 +12,7 @@ endif
 .PHONY: all clean FORCE
 
 all: $(VERSION_HEADER)
-	$(CXX) -shared -fPIC $(EXTRA_FLAGS) -I.build main.cpp Config.cpp DropIndicator.cpp NativeDrag.cpp OverviewGesture.cpp OverviewManager.cpp OverviewPassElement.cpp OverviewRender.cpp Window.cpp scrollOverview.cpp -o scrolloverview.so -g `pkg-config --cflags pixman-1 libdrm hyprland pangocairo libinput libudev wayland-server xkbcommon '$(LUA_PKG) >= 5.4'` -std=c++2b -Wno-narrowing
+	$(CXX) -shared -fPIC $(EXTRA_FLAGS) -I.build main.cpp Config.cpp DropIndicator.cpp FloorManager.cpp NativeDrag.cpp OverviewGesture.cpp OverviewManager.cpp OverviewPassElement.cpp OverviewRender.cpp Window.cpp WorkspaceLabels.cpp scrollOverview.cpp -o scrolloverview.so -g `pkg-config --cflags pixman-1 libdrm hyprland pangocairo librsvg-2.0 libinput libudev wayland-server xkbcommon '$(LUA_PKG) >= 5.4'` `pkg-config --libs pangocairo librsvg-2.0` -std=c++2b -Wno-narrowing
 
 $(VERSION_HEADER): FORCE $(VERSION_SCRIPT)
 	sh $(VERSION_SCRIPT) $@ .

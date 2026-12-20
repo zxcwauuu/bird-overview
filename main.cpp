@@ -24,11 +24,13 @@ using namespace Hyprutils::String;
 
 #include "globals.hpp"
 #include "Config.hpp"
+#include "FloorManager.hpp"
 #include "PluginVersion.hpp"
 #include "scrollOverview.hpp"
 #include "OverviewGesture.hpp"
 #include "OverviewOpen.hpp"
 #include "Window.hpp"
+#include "WorkspaceLabels.hpp"
 
 // Methods
 static CFunctionHook* g_pScrollRenderWorkspaceHook = nullptr;
@@ -360,8 +362,10 @@ static SDispatchResult onOverviewDispatcher(std::string arg) {
         return {};
     }
 
-    if (ACTION != "toggle" && ACTION != "on" && ACTION != "open" && ACTION != "enable")
-        return {.success = false, .error = "invalid arg. expected toggle|open|close|select [monitor|all]"};
+    const bool IS_ALTTAB = ACTION == "alttab" || ACTION == "alttab_prev" || ACTION == "alttab_floor" || ACTION == "alttab_floor_prev";
+
+    if (ACTION != "toggle" && ACTION != "on" && ACTION != "open" && ACTION != "enable" && !IS_ALTTAB)
+        return {.success = false, .error = "invalid arg. expected toggle|open|close|select|alttab|alttab_prev|alttab_floor|alttab_floor_prev [monitor|all]"};
 
     if (ACTION == "toggle" && TARGET.empty() && closeCrossMonitorDragSession())
         return {};
@@ -371,6 +375,46 @@ static SDispatchResult onOverviewDispatcher(std::string arg) {
         return {.success = false, .error = TARGET.empty() ? "no active monitor" : "monitor not found: " + TARGET};
 
     const bool ALL_OPEN = std::ranges::all_of(MONITORS, [](const auto& monitor) { return !!scrollOverviewForMonitor(monitor); });
+    if (IS_ALTTAB) {
+        if (!ALL_OPEN) {
+            for (const auto& monitor : MONITORS) {
+                const auto opened = openOverview(monitor);
+                if (!opened.overview)
+                    return {.success = false, .error = "failed enabling overview hooks (is other overview plugin enabled?)"};
+                if (opened.overview->isClosing())
+                    opened.overview->reopen();
+                opened.overview->setAltTabMode(true);
+            }
+            return {};
+        }
+
+        bool reopenedClosing = false;
+        for (const auto& monitor : MONITORS) {
+            if (const auto overview = scrollOverviewForMonitor(monitor)) {
+                if (overview->isClosing()) {
+                    overview->reopen();
+                    reopenedClosing = true;
+                }
+                overview->setAltTabMode(true);
+            }
+        }
+        if (!reopenedClosing) {
+            const auto targetOverview =
+                (!TARGET.empty() && TARGET != "all") ? scrollOverviewForMonitor(MONITORS.front()) : activeScrollOverview();
+            if (targetOverview) {
+                if (ACTION == "alttab")
+                    targetOverview->altTabStepHorizontal(true);
+                else if (ACTION == "alttab_prev")
+                    targetOverview->altTabStepHorizontal(false);
+                else if (ACTION == "alttab_floor")
+                    targetOverview->altTabStepFloor(true);
+                else if (ACTION == "alttab_floor_prev")
+                    targetOverview->altTabStepFloor(false);
+            }
+        }
+        return {};
+    }
+
     if (ACTION == "toggle" && ALL_OPEN) {
         for (const auto& monitor : MONITORS) {
             if (const auto overview = scrollOverviewForMonitor(monitor)) {
@@ -692,7 +736,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             overview->onPreRender();
     });
 
-    g_configReloadHook = Event::bus()->m_events.config.reloaded.listen([] { reconcileNativeDragHook(); });
+    g_configReloadHook = Event::bus()->m_events.config.reloaded.listen([] {
+        CWorkspaceLabels::clearResolverCache();
+        reconcileNativeDragHook();
+    });
 
     g_nativeDragMouseMoveHook = Event::bus()->m_events.input.mouse.move.listen([](Vector2D, Event::SCallbackInfo& info) {
         if (info.cancelled || g_unloading || scrollOverviews().empty())
@@ -709,16 +756,22 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     ScrollOverview::Config::registerDispatcher("overview", ::onOverviewDispatcher);
     ScrollOverview::Config::registerDispatcher("navigate", ::onNavigateDispatcher);
     ScrollOverview::Config::registerDispatcher("window", ::onWindowDispatcher);
+    ScrollOverview::Config::registerDispatcher("floor", ScrollOverview::Floors::dispatchFloor);
+    ScrollOverview::Config::registerDispatcher("movetofloor", ScrollOverview::Floors::dispatchMoveToFloor);
+    ScrollOverview::Config::registerDispatcher("workspace", ScrollOverview::Floors::dispatchWorkspace);
+    ScrollOverview::Config::registerDispatcher("movetoworkspace", ScrollOverview::Floors::dispatchMoveToWorkspace);
     ScrollOverview::Config::registerGesture(::onRegisterOverviewGesture, ::overviewGestureKeyword);
     ScrollOverview::Config::registerConfig();
+    ScrollOverview::Floors::init();
 
-    return {"scrolloverview", "A plugin for an overview", "Vaxry, yayuuu", SCROLLOVERVIEW_VERSION};
+    return {"scrolloverview", "A plugin for an overview", "Vaxry, yayuuu, zxcwauuu", SCROLLOVERVIEW_VERSION};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).removeAllOfType("CScrollOverviewPassElement");
 
     g_unloading = true;
+    ScrollOverview::Floors::shutdown();
     g_nativeDragMouseMoveHook.reset();
     g_configReloadHook.reset();
     if (g_pScrollChangeWorkspaceHook)

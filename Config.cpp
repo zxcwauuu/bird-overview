@@ -58,10 +58,10 @@ SDispatcher* findDispatcher(const std::string_view name) {
     static SDispatcher registrations[] = {
         {
             .name            = "overview",
-            .argPattern      = std::regex{R"(^(select|(toggle|on|open|enable|off|close|disable)([ \t]+(all|[^ \t"\\]+))?)$)"},
+            .argPattern      = std::regex{R"(^(select|(toggle|on|open|enable|off|close|disable|alttab|alttab_prev|alttab_floor|alttab_floor_prev)([ \t]+(all|[^ \t"\\]+))?)$)"},
             .defaultArg      = "toggle",
             .typeArgError    = "expected an optional string argument; did you forget quotes around it?",
-            .invalidArgError = "expected select or toggle/open/close [monitor|all] (aliases: on, enable, off, disable)",
+            .invalidArgError = "expected select or toggle/open/close/alttab/alttab_prev/alttab_floor/alttab_floor_prev [monitor|all] (aliases: on, enable, off, disable)",
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "overview"); },
         },
         {
@@ -77,6 +77,34 @@ SDispatcher* findDispatcher(const std::string_view name) {
             .typeArgError    = "expected a string argument",
             .invalidArgError = "expected one of: select, close",
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "window"); },
+        },
+        {
+            .name            = "floor",
+            .argPattern      = std::regex{"^([1-9][0-9]*|up|down|prev|next)$"},
+            .typeArgError    = "expected a string argument",
+            .invalidArgError = "expected a positive floor number or one of: up, down, prev, next",
+            .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "floor"); },
+        },
+        {
+            .name            = "movetofloor",
+            .argPattern      = std::regex{R"(^([1-9][0-9]*|up|down|prev|next)([ \t]+silent)?$)"},
+            .typeArgError    = "expected a string argument",
+            .invalidArgError = "expected a positive floor number or up/down/prev/next with optional 'silent'",
+            .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "movetofloor"); },
+        },
+        {
+            .name            = "workspace",
+            .argPattern      = std::regex{"^[1-9][0-9]*$"},
+            .typeArgError    = "expected a string argument",
+            .invalidArgError = "expected a positive workspace slot number",
+            .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "workspace"); },
+        },
+        {
+            .name            = "movetoworkspace",
+            .argPattern      = std::regex{R"(^[1-9][0-9]*([ \t]+silent)?$)"},
+            .typeArgError    = "expected a string argument",
+            .invalidArgError = "expected a positive workspace slot number with optional 'silent'",
+            .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "movetoworkspace"); },
         },
     };
 
@@ -427,6 +455,11 @@ static void defineConfigValues() {
     addValue(makeShared<CIntValue>("plugin:scrolloverview:wallpaper", "wallpaper mode", 0, SIntValueOptions{.min = 0, .max = 2}));
     addValue(makeShared<CStringValue>("plugin:scrolloverview:wallpaper_layer", "wallpaper layer detection: auto, background, or bottom", Hyprlang::STRING{"auto"}));
     addValue(makeShared<CBoolValue>("plugin:scrolloverview:blur", "blur the overview wallpaper", false));
+    addValue(makeShared<CBoolValue>("plugin:scrolloverview:workspace_labels", "show open app icons and names above each workspace", false));
+    addValue(makeShared<CBoolValue>("plugin:scrolloverview:floors:enabled", "enable 2D vertical floors layout", false));
+    addValue(makeShared<CIntValue>("plugin:scrolloverview:floors:stride", "workspace IDs reserved per floor", 10, SIntValueOptions{.min = 2, .max = 100}));
+    addValue(makeShared<CIntValue>("plugin:scrolloverview:floors:gap", "vertical gap between floors (-1 uses workspace_gap)", -1, SIntValueOptions{.min = -1}));
+    addValue(makeShared<CBoolValue>("plugin:scrolloverview:floors:row_labels", "show floor labels (F1, F2, ...) in overview", true));
     addValue(makeShared<CBoolValue>("plugin:scrolloverview:shadow:enabled", "draw a shadow around each workspace card", false));
     addValue(makeShared<CIntValue>("plugin:scrolloverview:shadow:range", "workspace card shadow range", -1));
     addValue(makeShared<CIntValue>("plugin:scrolloverview:shadow:render_power", "workspace card shadow render power", -1));
@@ -539,6 +572,27 @@ EWallpaperLayer getWallpaperLayer(PHLMONITOR monitor) {
 
 bool getBlur(PHLMONITOR monitor) {
     return getValue<bool>("plugin:scrolloverview:blur", monitor);
+}
+
+bool getWorkspaceLabels(PHLMONITOR monitor) {
+    return getValue<bool>("plugin:scrolloverview:workspace_labels", monitor);
+}
+
+bool getFloorsEnabled(PHLMONITOR monitor) {
+    return getValue<bool>("plugin:scrolloverview:floors:enabled", monitor);
+}
+
+int getFloorsStride(PHLMONITOR monitor) {
+    return std::clamp<int>(getValue<int>("plugin:scrolloverview:floors:stride", monitor), 2, 100);
+}
+
+int getFloorsGap(PHLMONITOR monitor) {
+    const int GAP = getValue<int>("plugin:scrolloverview:floors:gap", monitor);
+    return GAP < 0 ? getWorkspaceGap(monitor) : GAP;
+}
+
+bool getFloorsRowLabels(PHLMONITOR monitor) {
+    return getValue<bool>("plugin:scrolloverview:floors:row_labels", monitor);
 }
 
 ::Config::CCssGapData getCssGapData(const std::string& name) {

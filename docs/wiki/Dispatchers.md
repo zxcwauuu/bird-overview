@@ -1,54 +1,139 @@
-Dispatchers are runtime actions exposed by ScrollOverview for controlling the plugin. They let you open, close, or toggle the overview on one or more monitors, move the current selection between windows and workspaces, and select or close windows from inside the overview.
+Dispatchers are runtime actions exposed by ScrollOverview for controlling the overview, switching floors and workspace slots, navigating inside the overview, and acting on windows.
 
-You can call dispatchers directly from your Lua configuration using `hl.plugin.scrolloverview.<dispatcher>(...)`. This makes them suitable for keybinds, submaps, event handlers, and custom Lua functions. The same actions can also be invoked externally over Hyprland IPC with `hyprctl dispatch`, which is useful for shell scripts, status bars, launchers, and other automation.
+- In **Hyprlang** (`hyprland.conf`), invoke them as `scrolloverview:<dispatcher>, <arg>`.
+- In **Lua** (`hyprland.lua`), invoke them as `hl.plugin.scrolloverview.<dispatcher>("<arg>")`.
+- Over **CLI / IPC**, use `hyprctl dispatch scrolloverview:<dispatcher> "<arg>"` (works with both Hyprlang and Lua configs).
 
 ## Usage examples
 
-### Keybind
+### Hyprlang keybinds
 
-Bind `SUPER + g` to toggle the overview on all monitors:
+```ini
+# hyprland.conf
+bind = SUPER, g, scrolloverview:overview, toggle all
+bind = ALT, TAB, scrolloverview:overview, alttab all
+bind = ALT SHIFT, TAB, scrolloverview:overview, alttab_prev all
+bind = ALT, grave, scrolloverview:overview, alttab_floor all
+
+bind = ALT, 1, scrolloverview:workspace, 1
+bind = ALT SHIFT, 1, scrolloverview:movetoworkspace, 1
+bind = ALT CTRL, 1, scrolloverview:movetoworkspace, 1 silent
+
+bind = SUPER, 1, scrolloverview:floor, 1
+bind = SUPER SHIFT, 1, scrolloverview:movetofloor, 1
+bind = SUPER, Page_Down, scrolloverview:floor, down
+bind = SUPER, Page_Up, scrolloverview:floor, up
+```
+
+### Lua keybinds
 
 ```lua
 -- hyprland.lua
 hl.bind("SUPER + g", function()
     hl.plugin.scrolloverview.overview("toggle all")
 end)
-```
 
-A dispatcher does not have to be used only as a standalone keybind action. It can be called from any Lua function and combined with conditions, configuration changes, timers, or other dispatchers as part of a larger script.
+hl.bind("ALT + TAB", function()
+    hl.plugin.scrolloverview.overview("alttab all")
+end)
+hl.bind("ALT + SHIFT + TAB", function()
+    hl.plugin.scrolloverview.overview("alttab_prev all")
+end)
+hl.bind("ALT + grave", function()
+    hl.plugin.scrolloverview.overview("alttab_floor all")
+end)
+
+for i = 1, 10 do
+    local slot = tostring(i)
+    local key = tostring(i % 10)
+
+    hl.bind("ALT + " .. key, function()
+        hl.plugin.scrolloverview.workspace(slot)
+    end)
+    hl.bind("ALT + SHIFT + " .. key, function()
+        hl.plugin.scrolloverview.movetoworkspace(slot)
+    end)
+    hl.bind("SUPER + " .. key, function()
+        hl.plugin.scrolloverview.floor(slot)
+    end)
+    hl.bind("SUPER + SHIFT + " .. key, function()
+        hl.plugin.scrolloverview.movetofloor(slot)
+    end)
+end
+```
 
 For navigation and window-action binds used while the overview is open, see [Keybind submap](Keybind-submap.md).
 
 ### CLI
 
-Pass the corresponding Lua dispatcher expression to `hyprctl dispatch`:
+Use standard `hyprctl dispatch` syntax from scripts, bars, or launchers:
 
 ```bash
-hyprctl dispatch 'hl.plugin.scrolloverview.overview("toggle")'
-hyprctl dispatch 'hl.plugin.scrolloverview.navigate("left")'
-hyprctl dispatch 'hl.plugin.scrolloverview.window("close")'
+hyprctl dispatch scrolloverview:overview "toggle all"
+hyprctl dispatch scrolloverview:floor down
+hyprctl dispatch scrolloverview:workspace 2
+hyprctl dispatch scrolloverview:navigate left
+hyprctl dispatch scrolloverview:window close
 ```
 
 ## Available dispatchers
 
-### `hl.plugin.scrolloverview.overview`
+### `scrolloverview:overview` / `hl.plugin.scrolloverview.overview`
 
 Controls the overview state.
 
 | option | description |
 | --- | --- |
 | `toggle [monitor\|all]` | toggle the active monitor, a named monitor, or every monitor |
+| `open [monitor\|all]` | open on the active monitor, a named monitor, or every monitor (aliases: `on`, `enable`) |
+| `close [monitor\|all]` | close every overview by default, or only the named monitor (aliases: `off`, `disable`) |
 | `select` | select the workspace under the cursor |
-| `close [monitor\|all]` | close every overview by default, or only the named monitor |
-| `off [monitor\|all]` | same as `close` |
-| `open [monitor\|all]` | open on the active monitor, a named monitor, or every monitor |
-| `on [monitor\|all]` | same as `open` |
+| `alttab [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step forward across workspaces (with wrap-around) on subsequent presses while open |
+| `alttab_prev [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step backward across workspaces (with wrap-around) on subsequent presses while open |
+| `alttab_floor [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step downward to the next floor row (with wrap-around, when `floors:enabled` is `true`) while open |
+| `alttab_floor_prev [monitor\|all]` | open the overview in [Alt+Tab hold mode](ALT-Tab-overview.md) on the first press, or step upward to the previous floor row (with wrap-around, when `floors:enabled` is `true`) while open |
 
-For example, `toggle DP-1` targets only `DP-1`, while `toggle all` opens all missing overviews or closes them when they are all already open. A bare `toggle` still targets only the active monitor, and a bare `close` closes all open overviews.
+For example, `toggle DP-1` targets only `DP-1`, while `toggle all` opens all missing overviews or closes them when they are all already open. A bare `toggle` targets only the active monitor, and a bare `close` closes all open overviews.
 
-### `hl.plugin.scrolloverview.navigate`
+### `scrolloverview:floor` / `hl.plugin.scrolloverview.floor`
 
-Moves the overview selection/focus between windows in the current workspace. If there are no more windows in that direction, it selects the next workspace when the direction matches the configured overview layout.
+Switches the active monitor to another floor (`floors:stride` workspaces per floor), restoring the last active slot remembered on that `(monitor, floor)`. When the target floor has no existing workspace on the current monitor, workspace IDs already owned by other monitors are skipped automatically in favor of the first free slot (`1..stride`) on that floor. Outside the overview, vertical floor changes temporarily map `slide*` → `slidevert*` and `slidefade*` → `slidefadevert*` workspace animations (preserving percentage parameters and leaving non-slide animations like `fade` untouched) without modifying your permanent animation configuration; inside an open overview, the selection moves to the target workspace in place.
+
+| option | description |
+| --- | --- |
+| `<N>` | switch to floor `N` (`1`, `2`, ...) |
+| `up` / `prev` | switch to the floor above (`max(1, current - 1)`) |
+| `down` / `next` | switch to the floor below (`current + 1`) |
+
+### `scrolloverview:movetofloor` / `hl.plugin.scrolloverview.movetofloor`
+
+Moves the focused window to the remembered slot on the target floor (or, on an empty target floor for the current monitor, the first free slot in `1..stride` not owned by another monitor).
+
+| option | description |
+| --- | --- |
+| `<N> [silent]` | move the focused window to floor `N`; append `silent` to stay on the current workspace |
+| `up \| prev [silent]` | move the focused window one floor up |
+| `down \| next [silent]` | move the focused window one floor down |
+
+### `scrolloverview:workspace` / `hl.plugin.scrolloverview.workspace`
+
+Switches to a 1-based workspace slot.
+
+| option | description |
+| --- | --- |
+| `<slot>` | when `floors:enabled` is `true`, switch to slot `1..stride` on the current floor (`(floor - 1) * stride + slot`); when `floors:enabled` is `false`, switch to numbered workspace `<slot>` |
+
+### `scrolloverview:movetoworkspace` / `hl.plugin.scrolloverview.movetoworkspace`
+
+Moves the focused window to a 1-based workspace slot.
+
+| option | description |
+| --- | --- |
+| `<slot> [silent]` | move the focused window to slot `<slot>` on the current floor (or numbered workspace `<slot>` when `floors:enabled` is `false`); append `silent` to keep focus on the current workspace |
+
+### `scrolloverview:navigate` / `hl.plugin.scrolloverview.navigate`
+
+Moves the overview selection/focus between windows in the current workspace. If there are no more windows in that direction, it selects the next workspace in that direction (supporting horizontal slots and vertical floors in [2D floors](Floors.md) mode, or the configured layout axis in 1D mode).
 
 | option | description |
 | --- | --- |
@@ -57,7 +142,7 @@ Moves the overview selection/focus between windows in the current workspace. If 
 | `up` | move selection up |
 | `down` | move selection down |
 
-### `hl.plugin.scrolloverview.window`
+### `scrolloverview:window` / `hl.plugin.scrolloverview.window`
 
 Acts on the window under the mouse cursor.
 

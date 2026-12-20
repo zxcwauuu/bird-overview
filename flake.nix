@@ -1,5 +1,5 @@
 {
-    description = "A scrollable overview plugin for Hyprland with optional hyprbars integration";
+    description = "A scrollable overview plugin for Hyprland with 2D floors, Alt+Tab switching, and workspace labels";
 
     inputs = {
         nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
@@ -18,7 +18,10 @@
         ...
     }:
         flake-parts.lib.mkFlake {inherit inputs;} {
-            systems = ["x86_64-linux"];
+            systems = [
+                "x86_64-linux"
+                "aarch64-linux"
+            ];
 
             perSystem = {
                 config,
@@ -34,7 +37,7 @@
                     version = self.shortRev or self.dirtyShortRev or "unknown";
                     src = ./.;
 
-                    buildInputs = [pkgs.lua5_4];
+                    buildInputs = [pkgs.lua5_4 pkgs.librsvg];
 
                     enableParallelBuilding = true;
                     dontUseCmakeConfigure = true;
@@ -54,8 +57,8 @@
                     '';
 
                     meta = {
-                        description = "Scrollable workspace overview plugin for Hyprland";
-                        homepage = "https://github.com/yayuuu/hyprland-scroll-overview";
+                        description = "Scrollable workspace overview plugin for Hyprland with 2D floors and Alt+Tab switching";
+                        homepage = "https://github.com/zxcwauuu/bird-overview";
                         license = pkgs.lib.licenses.bsd3;
                         platforms = pkgs.lib.platforms.linux;
                     };

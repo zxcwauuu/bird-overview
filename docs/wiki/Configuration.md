@@ -1,3 +1,6 @@
-- [Basic configuration](Basic-configuration.md) — plugin options, gestures, and configuration examples
-- [Dispatchers](Dispatchers.md) — commands for controlling the overview, navigation, and windows
+- [Basic configuration](Basic-configuration.md) — plugin options, gestures, and Hyprlang / Lua examples
+- [2D floors](Floors.md) — arrange workspaces into rows (floors) and bind floor/slot navigation
+- [Workspace labels](Workspace-labels.md) — show open application icons and names above workspace cards
+- [Dispatchers](Dispatchers.md) — commands for controlling the overview, floors, workspaces, navigation, and windows
+- [ALT + Tab overview](ALT-Tab-overview.md) — built-in hold-to-cycle workspace and floor switching (`alttab*`)
 - [Keybind submap](Keybind-submap.md) — customize input handling while the overview is open

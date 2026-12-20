@@ -2,6 +2,8 @@
 - [Installation](Installation.md)
 - [Configuration](Configuration.md)
   - [Basic configuration](Basic-configuration.md)
+  - [2D floors](Floors.md)
+  - [Workspace labels](Workspace-labels.md)
   - [Dispatchers](Dispatchers.md)
   - [Keybind submap](Keybind-submap.md)
 - [Advanced configuration](Advanced-configuration.md)

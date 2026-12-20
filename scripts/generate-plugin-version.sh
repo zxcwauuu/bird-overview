@@ -5,7 +5,7 @@ output=$1
 source_dir=${2:-.}
 version=${SCROLLOVERVIEW_BUILD_VERSION:-}
 
-if [ -z "$version" ] && git -C "$source_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [ -z "$version" ] && git -C "$source_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 && git -C "$source_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
     version=$(git -C "$source_dir" rev-parse --short=12 HEAD)
 
     if [ -n "$(git -C "$source_dir" status --porcelain --untracked-files=normal)" ]; then

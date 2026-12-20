@@ -7,9 +7,13 @@ project(scrolloverview
 
 set(CMAKE_CXX_STANDARD 23)
 
-file(GLOB_RECURSE SRC "*.cpp")
+file(GLOB SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
 add_library(scrolloverview SHARED ${SRC})
+target_compile_options(scrolloverview PRIVATE -Wno-narrowing)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(scrolloverview PRIVATE -fno-gnu-unique)
+endif()
 
 set(VERSION_HEADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(VERSION_HEADER "${VERSION_HEADER_DIR}/PluginVersion.hpp")
@@ -29,6 +33,7 @@ pkg_check_modules(deps REQUIRED IMPORTED_TARGET
     libdrm
     libinput
     libudev
+    librsvg-2.0
     pangocairo
     pixman-1
     wayland-server

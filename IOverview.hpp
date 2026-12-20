@@ -37,6 +37,10 @@ class IOverview {
     virtual void  selectHoveredWorkspace() = 0;
     virtual bool  moveSelection(const std::string& direction) = 0;
     virtual bool  windowDispatcherAction(const std::string& action) = 0;
+    virtual bool  focusWorkspaceInOverview(PHLWORKSPACE workspace) = 0;
+    virtual void  setAltTabMode(bool enabled) = 0;
+    virtual void  altTabStepHorizontal(bool forward = true) = 0;
+    virtual void  altTabStepFloor(bool forward = true)      = 0;
 
     virtual void  fullRender() = 0;
 
