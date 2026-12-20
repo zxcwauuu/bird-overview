@@ -77,12 +77,21 @@ jobs:
         with:
           name: hyprland
 
+      - name: Lock flake inputs for target Hyprland version
+        env:
+          HYPRLAND_REF: ${{ matrix.hyprland_ref }}
+        run: |
+          sed -i "s|hyprland.url = \"github:hyprwm/Hyprland\";|hyprland.url = \"${HYPRLAND_REF}\";|" flake.nix
+          grep -qF "hyprland.url = \"${HYPRLAND_REF}\";" flake.nix
+          rm -f flake.lock
+          nix flake lock
+
       - name: Build default package (Make)
-        run: nix build --no-write-lock-file --override-input hyprland "${{ matrix.hyprland_ref }}" --print-build-logs
+        run: nix build --print-build-logs
 
       - name: Verify CMake and Meson builds
         run: |
-          nix develop --no-write-lock-file --override-input hyprland "${{ matrix.hyprland_ref }}" --command bash -euo pipefail -c '
+          nix develop --command bash -euo pipefail -c '
             cmake -B /tmp/build-cmake -DCMAKE_BUILD_TYPE=Release
             cmake --build /tmp/build-cmake -j
             meson setup /tmp/build-meson --buildtype=release

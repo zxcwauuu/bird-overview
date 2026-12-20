@@ -2,7 +2,7 @@
     description = "A scrollable overview plugin for Hyprland with 2D floors, Alt+Tab switching, and workspace labels";
 
     inputs = {
-        nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
+        nixpkgs.follows = "hyprland/nixpkgs";
         hyprland.url = "github:hyprwm/Hyprland";
         flake-parts = {
             url = "github:hercules-ci/flake-parts";
