@@ -100,6 +100,7 @@ bind = SUPER, Page_Up, scrolloverview:floor, up
 - Missing target workspaces are created on the current monitor.
 - `workspace` and `movetoworkspace` with floors enabled accept slots from `1` to `stride` and act on the current floor. With floors disabled they behave like plain workspace numbers.
 - `floor` and `movetofloor` always use `floors:stride`, even when `floors:enabled` is `false`.
-- When the overview is open, the dispatchers move the overview selection instead of switching workspaces (and you can also step across floors in [Alt+Tab hold mode](ALT-Tab-overview.md) via `overview alttab_floor` / `alttab_floor_prev`).
+- When the overview is open, the dispatchers move the overview selection instead of switching workspaces (and you can also step across floors in [Alt+Tab hold mode](ALT-Tab-overview.md) via `overview alttab_floor` / `alttab_floor_prev`). If an overview is currently closing and cannot focus the target workspace, `floor` and `workspace` fall back to Hyprland's standard workspace switch.
+- Computed workspace IDs are bounds-checked against `uint32_t` (`1`–`4294967295`) and return a dispatcher error on overflow instead of wrapping around.
 
 [Back to Configuration](Configuration.md)

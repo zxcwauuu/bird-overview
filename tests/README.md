@@ -8,6 +8,7 @@ Production-linked C++23 unit tests directly `#include`-ing pure production heade
 ./tests/run_tests.sh              # Default (-O2 -Wall -Wextra -Werror -pthread)
 ./tests/run_tests.sh --sanitize   # ASan + UBSan
 ./tests/run_tests.sh --tsan       # ThreadSanitizer (separate from ASan/UBSan)
+./tests/smoke_hyprland.sh /path/to/libscrolloverview.so  # isolated headless Hyprland smoke test
 ```
 
 `--sanitize` and `--tsan` are mutually exclusive. `--tsan` defaults `TSAN_OPTIONS` to `halt_on_error=1:second_deadlock_stack=1`.

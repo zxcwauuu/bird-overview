@@ -43,6 +43,18 @@ When adding a source file, add it to the `Makefile` (CMake and Meson glob `*.cpp
 and add any new `pkg-config` dependency to `Makefile`, `CMakeLists.txt`,
 `meson.build` and `flake.nix`.
 
+## Testing
+
+```bash
+./tests/run_tests.sh
+./tests/run_tests.sh --sanitize
+./tests/run_tests.sh --tsan
+```
+
+All function hooks and signal listeners are managed via `HookManager`
+(`HookManager.hpp/.cpp`), and Hyprland internal/private access is isolated in
+`HyprlandCompat.cpp`.
+
 ## Development Notes
 
 Changes should not break rendering on HDR outputs, vertical and horizontal

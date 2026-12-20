@@ -192,8 +192,19 @@ Set `cross_monitor_drag = true` to drag windows between monitors through the ove
 - **Workspace IDs & floors**: workspace `N` maps to floor `(N - 1) / stride + 1`, slot `(N - 1) % stride + 1`. Named workspaces appear on Floor 1 (`F1`), special workspaces are excluded. On multi-monitor setups, switching to a floor that has no workspace on the current monitor picks the first slot not owned by another monitor.
 - **Alt+Tab & custom submaps**: the held modifier (`Alt`, `Super`, or `Ctrl`) is detected automatically on open (`AltGr` / `ISO_Level3_Shift` is ignored). If you configure a custom `submap_name`, bind your `alttab*` keys as universal (`bindu` in Hyprlang / `{ submap_universal = true }` in Lua) so repeated presses fire while the submap is active.
 - **Mouse / trackpad in floors mode**: vertical wheel steps floors, horizontal wheel or `Shift + wheel` steps workspaces horizontally, 2D trackpad pans freely, and `Ctrl + scroll` scrolls columns on `scrolling`-layout workspaces.
-- **App icons & reloads**: `workspace_labels` searches `$XDG_DATA_HOME` and `$XDG_DATA_DIRS` (including NixOS profiles and Flatpak exports). Run `hyprctl reload` to refresh the `.desktop` and icon cache after installing new apps or changing your icon theme.
-- **Hyprland updates**: the plugin hooks Hyprland internals and must be rebuilt (`hyprpm update` or `make clean && make`) after every Hyprland update.
+- **App icons & reloads**: `workspace_labels` searches `$XDG_DATA_HOME` and `$XDG_DATA_DIRS` (including NixOS profiles and Flatpak exports). Desktop/icon indexing and SVG/PNG decoding run lazily in a bounded background worker with LRU caches and `eventfd` redraw wakeup (so disabled `workspace_labels` starts no worker and open overviews do not stall on disk I/O). Run `hyprctl reload` to invalidate label textures and refresh the cache after installing new apps or changing your icon theme.
+- **Gestures, Alt+Tab & unload hygiene**: interrupted trackpad gestures restore the previous overview state without committing selection, `open` reopens a closing overview, `Alt+Tab` release closes only participating monitors, and unloading removes only the plugin's own registered gestures.
+- **Hyprland updates**: the plugin hooks Hyprland internals (isolated in `HyprlandCompat`) and must be rebuilt (`hyprpm update` or `make clean && make`) after every Hyprland update.
+
+## Testing
+
+```bash
+./tests/run_tests.sh              # C++23 unit tests (Release)
+./tests/run_tests.sh --sanitize   # ASan + UBSan
+./tests/run_tests.sh --tsan       # ThreadSanitizer
+```
+
+See [tests/README.md](tests/README.md) for suite details and the isolated `tests/smoke_hyprland.sh` helper.
 
 ## Documentation
 
