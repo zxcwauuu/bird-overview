@@ -4,6 +4,7 @@
 #include "globals.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <hyprland/src/desktop/DesktopTypes.hpp>
 #include <hyprland/src/render/Texture.hpp>
 #include <string>
@@ -20,6 +21,7 @@ class CWorkspaceLabels {
     SP<Render::ITexture> getFloorBadgeTexture(int floor, float monitorScale);
     void                 clear();
 
+    static void     attachEventLoop(std::function<void()> onAssetsUpdated);
     static void     clearResolverCache();
     static bool     consumeIndexUpdated();
     static uint64_t indexGeneration();

@@ -2,7 +2,9 @@
 #include "WorkspaceLabelsCore.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,13 +15,17 @@
 #include <numbers>
 #include <sstream>
 #include <string_view>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
 #include <librsvg/rsvg.h>
+#include <wayland-server.h>
 
+#include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
 #include <hyprland/src/render/Renderer.hpp>
@@ -477,6 +483,60 @@ class CAppResolver {
         return nullptr;
     }
 
+    void attachEventLoop(std::function<void()> onAssetsUpdated) {
+        m_core.resetForRestart();
+
+        wl_event_loop* loop = (g_pCompositor && g_pCompositor->m_wlEventLoop) ? g_pCompositor->m_wlEventLoop : nullptr;
+
+        if (!onAssetsUpdated || !loop) {
+            detachEventSource();
+            m_onAssetsUpdated = nullptr;
+            if (!m_core.isWorkerRunning()) {
+                m_core.setOnAssetsReady(nullptr);
+                const int fd = m_notifyFd.exchange(-1, std::memory_order_acq_rel);
+                if (fd >= 0)
+                    ::close(fd);
+            }
+            return;
+        }
+
+        // Same loop already attached: update callback in-place to avoid replacing the fd
+        // while the background worker might be running.
+        if (m_eventSource && m_attachedLoop == loop && m_notifyFd.load(std::memory_order_acquire) >= 0) {
+            m_onAssetsUpdated = std::move(onAssetsUpdated);
+            return;
+        }
+
+        detachEventSource();
+        m_onAssetsUpdated = std::move(onAssetsUpdated);
+
+        int  fd        = m_notifyFd.load(std::memory_order_acquire);
+        bool createdFd = false;
+        if (fd < 0) {
+            fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (fd < 0) {
+                m_onAssetsUpdated = nullptr;
+                return;
+            }
+            createdFd = true;
+        }
+
+        wl_event_source* src = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, &CAppResolver::onEventFdReadable, this);
+        if (!src) {
+            if (createdFd)
+                ::close(fd);
+            m_onAssetsUpdated = nullptr;
+            return;
+        }
+
+        if (createdFd)
+            m_notifyFd.store(fd, std::memory_order_release);
+
+        m_eventSource  = src;
+        m_attachedLoop = loop;
+        m_core.setOnAssetsReady([this] { signalEventFd(); });
+    }
+
     void clearCache() {
         m_core.clearCache();
     }
@@ -490,16 +550,80 @@ class CAppResolver {
     }
 
     void shutdown() {
+        detachEventSource();
+        m_onAssetsUpdated = nullptr;
         m_core.shutdown();
+        m_core.setOnAssetsReady(nullptr);
+        const int fd = m_notifyFd.exchange(-1, std::memory_order_acq_rel);
+        if (fd >= 0)
+            ::close(fd);
         m_iconSurfaceCache.clear();
         m_iconPathCache.clear();
         m_cachedIndex.reset();
     }
 
   private:
-    std::mutex   m_cfgMutex;
-    SIndexConfig m_pendingConfig;
-    TCore        m_core;
+    std::mutex            m_cfgMutex;
+    SIndexConfig          m_pendingConfig;
+    TCore                 m_core;
+    std::atomic<int>      m_notifyFd{-1};
+    wl_event_loop*        m_attachedLoop = nullptr;
+    wl_event_source*      m_eventSource  = nullptr;
+    std::function<void()> m_onAssetsUpdated;
+
+    void detachEventSource() {
+        if (m_eventSource) {
+            if (g_pCompositor && g_pCompositor->m_wlEventLoop == m_attachedLoop)
+                wl_event_source_remove(m_eventSource);
+            m_eventSource  = nullptr;
+            m_attachedLoop = nullptr;
+        }
+    }
+
+    void signalEventFd() const {
+        const int fd = m_notifyFd.load(std::memory_order_acquire);
+        if (fd < 0)
+            return;
+
+        const uint64_t one = 1;
+        while (true) {
+            const ssize_t rc = ::write(fd, &one, sizeof(one));
+            if (rc == static_cast<ssize_t>(sizeof(one)))
+                return;
+            if (rc < 0 && errno == EINTR)
+                continue;
+            return;
+        }
+    }
+
+    static int onEventFdReadable(int fd, uint32_t /*mask*/, void* data) {
+        uint64_t count = 0;
+        while (true) {
+            const ssize_t rc = ::read(fd, &count, sizeof(count));
+            if (rc > 0)
+                continue;
+            if (rc < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+
+        auto* self = static_cast<CAppResolver*>(data);
+        if (!self)
+            return 0;
+
+        auto cb = self->m_onAssetsUpdated;
+        if (!cb)
+            return 0;
+
+        if (!self->consumeIndexUpdated())
+            return 0;
+
+        try {
+            cb();
+        } catch (...) {
+        }
+        return 0;
+    }
 
     // Render-thread-only caches (ensures Cairo surfaces are created/destroyed only on render thread).
     std::shared_ptr<const SResolverIndex>    m_cachedIndex;
@@ -933,6 +1057,10 @@ void drawTextWithShadow(cairo_t* cr, PangoLayout* layout, double x, double y, do
 void CWorkspaceLabels::clear() {
     m_textureCache.clear();
     m_floorBadgeCache.clear();
+}
+
+void CWorkspaceLabels::attachEventLoop(std::function<void()> onAssetsUpdated) {
+    CAppResolver::instance().attachEventLoop(std::move(onAssetsUpdated));
 }
 
 void CWorkspaceLabels::clearResolverCache() {

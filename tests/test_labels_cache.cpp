@@ -3,6 +3,7 @@
 #include "test_harness.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -11,10 +12,13 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <sys/eventfd.h>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -617,6 +621,219 @@ TEST_CASE("WorkspaceLabelsCore handles concurrent stress and idempotent shutdown
     core.shutdown(); // Idempotent.
     CHECK(!core.isWorkerRunning());
     CHECK(!core.enqueueIconDecode("after_shutdown.svg", 16));
+}
+
+TEST_CASE("WorkspaceLabelsCore wakes sleeping thread immediately via eventfd and poll") {
+    const int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(efd >= 0);
+
+    struct SFdGuard {
+        int fd;
+        ~SFdGuard() {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    } fdGuard{efd};
+
+    std::atomic<int> notifyCount{0};
+
+    auto waitAndDrainEventFd = [&](int timeoutMs) -> bool {
+        struct pollfd pfd{.fd = efd, .events = POLLIN, .revents = 0};
+        int           rc = 0;
+        do {
+            rc = ::poll(&pfd, 1, timeoutMs);
+        } while (rc < 0 && errno == EINTR);
+        if (rc <= 0 || (pfd.revents & POLLIN) == 0)
+            return false;
+
+        uint64_t val = 0;
+        while (true) {
+            const ssize_t n = ::read(efd, &val, sizeof(val));
+            if (n > 0)
+                continue;
+            if (n < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        return true;
+    };
+
+    CWorkspaceLabelsCore<STestIndex> core(
+        [](uint64_t gen, const auto&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            return std::make_shared<STestIndex>(STestIndex{.version = static_cast<int>(gen)});
+        },
+        [](const std::string&, int sizePx) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            SDecodedIcon out;
+            out.width  = sizePx;
+            out.height = sizePx;
+            out.stride = sizePx * 4;
+            out.pixels.assign(static_cast<size_t>(out.stride * out.height), 0xCD);
+            out.ok = true;
+            return out;
+        });
+
+    core.setOnAssetsReady([&] {
+        notifyCount.fetch_add(1, std::memory_order_release);
+        const uint64_t one = 1;
+        while (true) {
+            const ssize_t rc = ::write(efd, &one, sizeof(one));
+            if (rc == static_cast<ssize_t>(sizeof(one)))
+                return;
+            if (rc < 0 && errno == EINTR)
+                continue;
+            return;
+        }
+    });
+
+    // 1. Indexing completion wakes poll() immediately.
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)core.syncRenderCaches();
+    CHECK(waitAndDrainEventFd(2000));
+    const auto indexWakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(indexWakeMs < 1000);
+    CHECK(core.consumeAssetsUpdated());
+    CHECK(!core.consumeAssetsUpdated());
+    auto idxSync = core.syncRenderCaches();
+    CHECK(idxSync.indexChanged);
+    CHECK(idxSync.index != nullptr);
+
+    // 2. Icon decode completion wakes poll() immediately.
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(core.enqueueIconDecode("wake_test.svg", 32));
+    CHECK(waitAndDrainEventFd(2000));
+    const auto iconWakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+    CHECK(iconWakeMs < 1000);
+    CHECK(core.consumeAssetsUpdated());
+    auto iconSync = core.syncRenderCaches();
+    CHECK_EQ(iconSync.readyIcons.size(), size_t{1});
+    CHECK(iconSync.readyIcons[0].ok);
+    CHECK_EQ(notifyCount.load(std::memory_order_acquire), 2);
+
+    core.shutdown();
+    core.setOnAssetsReady(nullptr);
+}
+
+TEST_CASE("WorkspaceLabelsCore survives throwing onAssetsReady callback") {
+    std::atomic<int> notifyCalls{0};
+    std::atomic<int> buildCalls{0};
+
+    CWorkspaceLabelsCore<STestIndex> core(
+        [&](uint64_t, const auto&) {
+            const int n = buildCalls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            return std::make_shared<STestIndex>(STestIndex{.version = n});
+        },
+        [](const std::string&, int sizePx) {
+            SDecodedIcon out;
+            out.width  = sizePx;
+            out.height = sizePx;
+            out.stride = sizePx * 4;
+            out.pixels.assign(static_cast<size_t>(out.stride * out.height), 0x77);
+            out.ok = true;
+            return out;
+        });
+
+    core.setOnAssetsReady([&] {
+        const int n = notifyCalls.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n == 1)
+            throw std::runtime_error("notify boom");
+        if (n == 2)
+            throw 99;
+    });
+
+    // Build 1: callback throws std::runtime_error.
+    (void)core.syncRenderCaches();
+    CHECK(waitUntil([&] { return notifyCalls.load(std::memory_order_acquire) == 1 && core.indexGeneration() > 0; }));
+    CHECK(core.consumeAssetsUpdated());
+    auto s1 = core.syncRenderCaches();
+    CHECK(s1.indexChanged);
+    CHECK_EQ(s1.index->version, 1);
+
+    // Icon decode: callback throws non-std exception.
+    CHECK(core.enqueueIconDecode("after_throw.svg", 24));
+    CHECK(waitUntil([&] { return notifyCalls.load(std::memory_order_acquire) == 2 && core.readyDecodeCount() == 1; }));
+    CHECK(core.consumeAssetsUpdated());
+    auto s2 = core.syncRenderCaches();
+    CHECK_EQ(s2.readyIcons.size(), size_t{1});
+    CHECK(s2.readyIcons[0].ok);
+
+    // Build 2: worker is still alive and healthy; callback succeeds.
+    core.clearCache();
+    (void)core.syncRenderCaches();
+    CHECK(waitUntil([&] { return notifyCalls.load(std::memory_order_acquire) == 3 && buildCalls.load(std::memory_order_acquire) == 2; }));
+    auto s3 = core.syncRenderCaches();
+    CHECK(s3.indexChanged);
+    CHECK_EQ(s3.index->version, 2);
+
+    core.shutdown();
+}
+
+TEST_CASE("WorkspaceLabelsCore supports shutdown followed by resetForRestart") {
+    std::atomic<int> buildCalls{0};
+    std::atomic<int> notifyCalls{0};
+
+    CWorkspaceLabelsCore<STestIndex> core(
+        [&](uint64_t, const auto&) {
+            const int n = buildCalls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            return std::make_shared<STestIndex>(STestIndex{.version = n});
+        },
+        [](const std::string&, int sizePx) {
+            SDecodedIcon out;
+            out.width  = sizePx;
+            out.height = sizePx;
+            out.stride = sizePx * 4;
+            out.pixels.assign(static_cast<size_t>(out.stride * out.height), 0x33);
+            out.ok = true;
+            return out;
+        });
+
+    core.setOnAssetsReady([&] { notifyCalls.fetch_add(1, std::memory_order_release); });
+
+    // Initial lifecycle.
+    (void)core.syncRenderCaches();
+    CHECK(waitUntil([&] { return buildCalls.load(std::memory_order_acquire) == 1 && core.indexGeneration() > 0; }));
+    auto s1 = core.syncRenderCaches();
+    CHECK(s1.indexChanged);
+    CHECK_EQ(s1.index->version, 1);
+    const uint64_t gen1 = s1.generation;
+    CHECK(core.consumeAssetsUpdated());
+
+    // Calling resetForRestart() while active (not shut down) must be a safe no-op.
+    core.resetForRestart();
+    CHECK(!core.isDirty());
+    CHECK_EQ(core.indexGeneration(), gen1);
+
+    // Shutdown blocks new work.
+    core.shutdown();
+    CHECK(!core.isWorkerRunning());
+    CHECK(!core.enqueueIconDecode("blocked.svg", 16));
+    (void)core.syncRenderCaches();
+    CHECK(!core.isWorkerRunning());
+
+    // Simulate plugin reload in the same process.
+    core.resetForRestart();
+    CHECK(core.isDirty());
+    auto restartStart = core.syncRenderCaches();
+    CHECK(restartStart.clearCaches);
+    CHECK(waitUntil([&] { return buildCalls.load(std::memory_order_acquire) == 2 && core.indexGeneration() > gen1; }));
+    CHECK(core.consumeAssetsUpdated());
+    auto s2 = core.syncRenderCaches();
+    CHECK(s2.indexChanged);
+    CHECK(s2.index != nullptr);
+    CHECK_EQ(s2.index->version, 2);
+
+    // Icon decode works again after restart and fires notify callback.
+    const int notifyBeforeIcon = notifyCalls.load(std::memory_order_acquire);
+    CHECK(core.enqueueIconDecode("reloaded.svg", 20));
+    CHECK(waitUntil([&] {
+        return core.readyDecodeCount() == 1 && notifyCalls.load(std::memory_order_acquire) > notifyBeforeIcon;
+    }));
+    auto s3 = core.syncRenderCaches();
+    CHECK_EQ(s3.readyIcons.size(), size_t{1});
+    CHECK(s3.readyIcons[0].ok);
+
+    core.shutdown();
 }
 
 RUN_TEST_SUITE("LruCache & WorkspaceLabelsCore Tests")

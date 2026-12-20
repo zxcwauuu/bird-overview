@@ -31,9 +31,10 @@ class CWorkspaceLabelsCore {
     static constexpr size_t kMaxPendingDecodeJobs  = 64;
     static constexpr size_t kMaxReadyDecodeResults = 128;
 
-    using TShouldAbortFn  = std::function<bool()>;
-    using TIndexBuilderFn = std::function<std::shared_ptr<const IndexT>(uint64_t targetGen, const TShouldAbortFn& shouldAbort)>;
-    using TIconDecoderFn  = std::function<SDecodedIcon(const std::string& path, int sizePx)>;
+    using TShouldAbortFn   = std::function<bool()>;
+    using TIndexBuilderFn  = std::function<std::shared_ptr<const IndexT>(uint64_t targetGen, const TShouldAbortFn& shouldAbort)>;
+    using TIconDecoderFn   = std::function<SDecodedIcon(const std::string& path, int sizePx)>;
+    using TOnAssetsReadyFn = std::function<void()>;
 
     struct SSyncResult {
         uint64_t                      generation   = 0;
@@ -57,6 +58,14 @@ class CWorkspaceLabelsCore {
 
     static std::string iconCacheKey(const std::string& iconPath, int sizePx) {
         return iconPath + "#" + std::to_string(sizePx);
+    }
+
+    // Thread-safe setter for an optional wakeup callback invoked whenever the background
+    // worker publishes a new index or pushes a decoded icon result.
+    // Invoked outside m_mutex and wrapped in try/catch(...) so it cannot deadlock or crash the worker.
+    void setOnAssetsReady(TOnAssetsReadyFn cb) {
+        std::lock_guard<std::mutex> lock(m_notifyMutex);
+        m_onAssetsReady = std::move(cb);
     }
 
     bool isDirty() const {
@@ -245,6 +254,33 @@ class CWorkspaceLabelsCore {
         m_index.reset();
     }
 
+    // Re-enables the core after shutdown() (e.g., in-process plugin unload and reload).
+    // No-op if the core is not shut down or a worker thread is still joinable.
+    void resetForRestart() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_shuttingDown || m_worker.joinable())
+            return;
+
+        m_shuttingDown             = false;
+        m_stopRequested            = false;
+        m_dirty                    = true;
+        m_indexBuildPending        = false;
+        m_clearRenderCachesPending = true;
+        ++m_requestedGeneration;
+        m_indexTargetGen = 0;
+        m_index.reset();
+        m_pendingJobs.clear();
+        m_pendingKeys.clear();
+        m_inflightKey.clear();
+        m_inflightGen = 0;
+        m_readyResults.clear();
+        m_readyKeys.clear();
+
+        m_stopAtomic.store(false, std::memory_order_release);
+        m_activeTargetGen.store(m_requestedGeneration, std::memory_order_release);
+        m_assetsUpdated.store(false, std::memory_order_release);
+    }
+
   private:
     struct SDecodeJob {
         std::string path;
@@ -255,6 +291,9 @@ class CWorkspaceLabelsCore {
 
     const TIndexBuilderFn m_indexBuilder;
     const TIconDecoderFn  m_iconDecoder;
+
+    mutable std::mutex m_notifyMutex;
+    TOnAssetsReadyFn   m_onAssetsReady;
 
     mutable std::mutex             m_mutex;
     std::condition_variable        m_cv;
@@ -294,6 +333,20 @@ class CWorkspaceLabelsCore {
     bool shouldAbort(uint64_t targetGen) const {
         return m_stopAtomic.load(std::memory_order_acquire) ||
                m_activeTargetGen.load(std::memory_order_acquire) != targetGen;
+    }
+
+    void notifyAssetsReady() const {
+        TOnAssetsReadyFn cb;
+        {
+            std::lock_guard<std::mutex> lock(m_notifyMutex);
+            cb = m_onAssetsReady;
+        }
+        if (!cb)
+            return;
+        try {
+            cb();
+        } catch (...) {
+        }
     }
 
     void workerLoop() {
@@ -346,15 +399,21 @@ class CWorkspaceLabelsCore {
                     continue;
                 }
 
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_stopRequested)
-                    return;
-                if (m_requestedGeneration != indexTarget)
-                    continue;
+                bool notifyReady = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_stopRequested)
+                        return;
+                    if (m_requestedGeneration != indexTarget)
+                        continue;
 
-                m_index = std::move(newIndex);
-                m_publishedGeneration.store(indexTarget, std::memory_order_release);
-                m_assetsUpdated.store(true, std::memory_order_release);
+                    m_index = std::move(newIndex);
+                    m_publishedGeneration.store(indexTarget, std::memory_order_release);
+                    m_assetsUpdated.store(true, std::memory_order_release);
+                    notifyReady = true;
+                }
+                if (notifyReady)
+                    notifyAssetsReady();
             } else if (doDecode) {
                 SDecodedIcon decoded;
                 decoded.key        = decodeJob.key;
@@ -384,21 +443,27 @@ class CWorkspaceLabelsCore {
                 if (!decoded.ok)
                     m_iconFailureCount.fetch_add(1, std::memory_order_release);
 
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_inflightGen == decodeJob.generation && m_inflightKey == decodeJob.key) {
-                    m_inflightKey.clear();
-                    m_inflightGen = 0;
-                }
-                if (m_stopRequested)
-                    return;
-                if (decodeJob.generation != m_requestedGeneration)
-                    continue;
+                bool notifyReady = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_inflightGen == decodeJob.generation && m_inflightKey == decodeJob.key) {
+                        m_inflightKey.clear();
+                        m_inflightGen = 0;
+                    }
+                    if (m_stopRequested)
+                        return;
+                    if (decodeJob.generation != m_requestedGeneration)
+                        continue;
 
-                if (m_readyResults.size() < kMaxReadyDecodeResults && !m_readyKeys.contains(decoded.key)) {
-                    m_readyKeys.insert(decoded.key);
-                    m_readyResults.push_back(std::move(decoded));
-                    m_assetsUpdated.store(true, std::memory_order_release);
+                    if (m_readyResults.size() < kMaxReadyDecodeResults && !m_readyKeys.contains(decoded.key)) {
+                        m_readyKeys.insert(decoded.key);
+                        m_readyResults.push_back(std::move(decoded));
+                        m_assetsUpdated.store(true, std::memory_order_release);
+                        notifyReady = true;
+                    }
                 }
+                if (notifyReady)
+                    notifyAssetsReady();
             }
         }
     }
