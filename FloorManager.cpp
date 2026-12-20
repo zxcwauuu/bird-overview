@@ -4,10 +4,10 @@
 #include "IOverview.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <format>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +24,16 @@
 
 namespace {
 
+static_assert(std::is_same_v<::Workspace::WorkspaceIDContainer, uint32_t>,
+              "FloorMath MAX_WORKSPACE_ID must match Workspace::WorkspaceIDContainer");
+
+using ScrollOverview::Floors::isValidWorkspaceId;
+using ScrollOverview::Floors::MAX_WORKSPACE_ID;
+using ScrollOverview::Floors::parsePositiveInt;
+using ScrollOverview::Floors::parseTargetAndSilent;
+using ScrollOverview::Floors::resolveFloorTarget;
+using ScrollOverview::Floors::trimWhitespace;
+
 std::unordered_map<MONITORID, std::unordered_map<int, int>> g_lastSlotByMonitorFloor;
 CHyprSignalListener                                         g_workspaceActiveListener;
 
@@ -31,14 +41,6 @@ struct SSavedAnimConfig {
     std::string                                    name;
     Hyprutils::Animation::SAnimationPropertyConfig config;
 };
-
-std::string_view trimWhitespace(std::string_view sv) {
-    const auto first = sv.find_first_not_of(" \t\r\n");
-    if (first == std::string_view::npos)
-        return {};
-    const auto last = sv.find_last_not_of(" \t\r\n");
-    return sv.substr(first, last - first + 1);
-}
 
 std::optional<std::string> verticalStyleFor(std::string_view rawStyle) {
     const auto style = trimWhitespace(rawStyle);
@@ -122,47 +124,8 @@ class CScopedVerticalWorkspaceAnim {
     std::vector<SSavedAnimConfig> m_saved;
 };
 
-struct SParsedTargetArg {
-    std::string target;
-    bool        silent = false;
-    bool        valid  = false;
-};
-
-SParsedTargetArg parseTargetAndSilent(const std::string& arg) {
-    const auto trimmed = trimWhitespace(arg);
-    if (trimmed.empty())
-        return {};
-
-    const auto sep = trimmed.find_first_of(" \t");
-    if (sep == std::string_view::npos)
-        return {.target = std::string{trimmed}, .silent = false, .valid = true};
-
-    const auto target = trimmed.substr(0, sep);
-    const auto rest   = trimWhitespace(trimmed.substr(sep));
-    if (rest == "silent")
-        return {.target = std::string{target}, .silent = true, .valid = true};
-
-    return {};
-}
-
-std::optional<int> parsePositiveInt(std::string_view sv) {
-    int        value = 0;
-    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size() || value < 1)
-        return std::nullopt;
-    return value;
-}
-
-std::optional<int> resolveFloorTarget(std::string_view target, int currentFloor) {
-    if (target == "up" || target == "prev")
-        return std::max(1, currentFloor - 1);
-    if (target == "down" || target == "next")
-        return currentFloor + 1;
-    return parsePositiveInt(target);
-}
-
 bool isWorkspaceOwnedByOtherMonitor(int64_t id, const PHLMONITOR& monitor) {
-    if (id < 1)
+    if (!isValidWorkspaceId(id))
         return false;
 
     const ::Workspace::SWorkspaceNumberedID wsID{static_cast<::Workspace::WorkspaceIDContainer>(id)};
@@ -175,7 +138,7 @@ bool isWorkspaceOwnedByOtherMonitor(int64_t id, const PHLMONITOR& monitor) {
 }
 
 std::pair<PHLWORKSPACE, bool> findOrCreateNumberedWorkspace(int64_t id, PHLMONITOR monitor) {
-    if (id < 1)
+    if (!isValidWorkspaceId(id))
         return {nullptr, false};
 
     const ::Workspace::SWorkspaceNumberedID wsID{static_cast<::Workspace::WorkspaceIDContainer>(id)};
@@ -211,29 +174,19 @@ SFloorCoord coordForWorkspace(const PHLWORKSPACE& ws, int stride) {
         return {.floor = 1, .slot = 0};
 
     const auto numbered = ws->numberedID();
-    if (!numbered || *numbered < 1)
+    if (!numbered)
         return {.floor = 1, .slot = 0};
 
-    const int64_t safeStride = std::max(1, stride);
-    const int64_t id         = static_cast<int64_t>(*numbered);
-    return {
-        .floor = static_cast<int>((id - 1) / safeStride + 1),
-        .slot  = static_cast<int>((id - 1) % safeStride + 1),
-    };
-}
-
-int64_t workspaceIdFor(int floor, int slot, int stride) {
-    const int safeStride = std::max(1, stride);
-    const int safeFloor  = std::max(1, floor);
-    const int safeSlot   = std::clamp(slot, 1, safeStride);
-    return static_cast<int64_t>(safeFloor - 1) * safeStride + safeSlot;
+    return coordForWorkspaceId(static_cast<int64_t>(*numbered), stride);
 }
 
 int rememberedSlot(PHLMONITOR monitor, int floor, int stride) {
     if (!monitor)
         return 1;
+    if (floor < 1 || stride < 1)
+        return 0;
 
-    const int          safeStride = std::max(1, stride);
+    const int          safeStride = stride;
     std::optional<int> remembered;
     if (const auto monIt = g_lastSlotByMonitorFloor.find(monitor->id()); monIt != g_lastSlotByMonitorFloor.end()) {
         if (const auto floorIt = monIt->second.find(floor); floorIt != monIt->second.end()) {
@@ -271,12 +224,14 @@ int rememberedSlot(PHLMONITOR monitor, int floor, int stride) {
         return lowestSlot;
     }
 
-    const int candidateSlot = remembered.value_or(1);
-    if (!isWorkspaceOwnedByOtherMonitor(workspaceIdFor(floor, candidateSlot, safeStride), monitor))
+    const int     candidateSlot = remembered.value_or(1);
+    const int64_t candidateId   = workspaceIdFor(floor, candidateSlot, safeStride);
+    if (isValidWorkspaceId(candidateId) && !isWorkspaceOwnedByOtherMonitor(candidateId, monitor))
         return candidateSlot;
 
     for (int slot = 1; slot <= safeStride; ++slot) {
-        if (!isWorkspaceOwnedByOtherMonitor(workspaceIdFor(floor, slot, safeStride), monitor))
+        const int64_t slotId = workspaceIdFor(floor, slot, safeStride);
+        if (isValidWorkspaceId(slotId) && !isWorkspaceOwnedByOtherMonitor(slotId, monitor))
             return slot;
     }
 
@@ -310,11 +265,16 @@ SDispatchResult dispatchFloor(std::string arg) {
     if (!targetFloor)
         return {.success = false, .error = "invalid floor argument: " + arg};
 
+    if (!isValidWorkspaceId(workspaceIdFor(*targetFloor, 1, stride)))
+        return {.success = false, .error = std::format("floor {} exceeds maximum workspace ID ({}) for stride {}", *targetFloor, MAX_WORKSPACE_ID, stride)};
+
     const int slot = rememberedSlot(monitor, *targetFloor, stride);
     if (slot < 1)
         return {.success = false, .error = std::format("all {} workspace slots on floor {} are occupied by other monitors", stride, *targetFloor)};
 
     const int64_t targetId = workspaceIdFor(*targetFloor, slot, stride);
+    if (!isValidWorkspaceId(targetId))
+        return {.success = false, .error = std::format("floor {} slot {} exceeds maximum workspace ID ({}) for stride {}", *targetFloor, slot, MAX_WORKSPACE_ID, stride)};
 
     auto [targetWs, created] = findOrCreateNumberedWorkspace(targetId, monitor);
     if (!targetWs)
@@ -329,8 +289,8 @@ SDispatchResult dispatchFloor(std::string arg) {
         return {};
 
     if (const auto overview = scrollOverviewForMonitor(monitor)) {
-        overview->focusWorkspaceInOverview(targetWs);
-        return {};
+        if (overview->focusWorkspaceInOverview(targetWs))
+            return {};
     }
 
     std::optional<CScopedVerticalWorkspaceAnim> scopedAnim;
@@ -363,11 +323,16 @@ SDispatchResult dispatchMoveToFloor(std::string arg) {
     if (!targetFloor)
         return {.success = false, .error = "invalid movetofloor argument: " + arg};
 
+    if (!isValidWorkspaceId(workspaceIdFor(*targetFloor, 1, stride)))
+        return {.success = false, .error = std::format("floor {} exceeds maximum workspace ID ({}) for stride {}", *targetFloor, MAX_WORKSPACE_ID, stride)};
+
     const int slot = rememberedSlot(monitor, *targetFloor, stride);
     if (slot < 1)
         return {.success = false, .error = std::format("all {} workspace slots on floor {} are occupied by other monitors", stride, *targetFloor)};
 
     const int64_t targetId = workspaceIdFor(*targetFloor, slot, stride);
+    if (!isValidWorkspaceId(targetId))
+        return {.success = false, .error = std::format("floor {} slot {} exceeds maximum workspace ID ({}) for stride {}", *targetFloor, slot, MAX_WORKSPACE_ID, stride)};
 
     auto [targetWs, created] = findOrCreateNumberedWorkspace(targetId, monitor);
     if (!targetWs)
@@ -409,6 +374,8 @@ SDispatchResult dispatchWorkspace(std::string arg) {
 
         const int currentFloor = coordForWorkspace(monitor->m_activeWorkspace, stride).floor;
         targetId               = workspaceIdFor(currentFloor, *slot, stride);
+        if (!isValidWorkspaceId(targetId))
+            return {.success = false, .error = std::format("floor {} slot {} exceeds maximum workspace ID ({}) for stride {}", currentFloor, *slot, MAX_WORKSPACE_ID, stride)};
     }
 
     auto [targetWs, created] = findOrCreateNumberedWorkspace(targetId, monitor);
@@ -427,11 +394,10 @@ SDispatchResult dispatchWorkspace(std::string arg) {
         const auto targetMonitor = targetWs->m_monitor.lock();
         if (targetMonitor && targetMonitor != monitor) {
             if (const auto targetOverview = scrollOverviewForMonitor(targetMonitor)) {
-                targetOverview->focusWorkspaceInOverview(targetWs);
-                return {};
+                if (targetOverview->focusWorkspaceInOverview(targetWs))
+                    return {};
             }
-        } else {
-            overview->focusWorkspaceInOverview(targetWs);
+        } else if (overview->focusWorkspaceInOverview(targetWs)) {
             return {};
         }
     }
@@ -468,6 +434,8 @@ SDispatchResult dispatchMoveToWorkspace(std::string arg) {
 
         const int currentFloor = coordForWorkspace(monitor->m_activeWorkspace, stride).floor;
         targetId               = workspaceIdFor(currentFloor, *slot, stride);
+        if (!isValidWorkspaceId(targetId))
+            return {.success = false, .error = std::format("floor {} slot {} exceeds maximum workspace ID ({}) for stride {}", currentFloor, *slot, MAX_WORKSPACE_ID, stride)};
     }
 
     auto [targetWs, created] = findOrCreateNumberedWorkspace(targetId, monitor);

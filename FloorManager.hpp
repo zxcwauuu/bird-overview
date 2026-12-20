@@ -1,6 +1,7 @@
 #pragma once
 
-#include <cstdint>
+#include "FloorMath.hpp"
+
 #include <string>
 
 #include <hyprland/src/desktop/DesktopTypes.hpp>
@@ -8,16 +9,10 @@
 
 namespace ScrollOverview::Floors {
 
-struct SFloorCoord {
-    int floor = 1;
-    int slot  = 1;
-};
-
 void            init();
 void            shutdown();
 
 SFloorCoord     coordForWorkspace(const PHLWORKSPACE& ws, int stride);
-int64_t         workspaceIdFor(int floor, int slot, int stride);
 int             rememberedSlot(PHLMONITOR monitor, int floor, int stride);
 void            rememberWorkspace(const PHLWORKSPACE& ws);
 

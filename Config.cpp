@@ -116,20 +116,28 @@ int runDispatcherNow(lua_State* L, const SDispatcher& dispatcher, const char* ar
     if (!dispatcher.dispatcher)
         return luaL_error(L, "%s: dispatcher is not registered", dispatcher.name.data());
 
-    const auto result = dispatcher.dispatcher(arg);
-    if (!result.success)
-        return luaL_error(L, "%s: %s", dispatcher.name.data(), result.error.c_str());
-
-    return 0;
+    // Leave C++ scopes before lua_error performs its longjmp.
+    bool failed = false;
+    {
+        const auto result = dispatcher.dispatcher(arg);
+        if (!result.success) {
+            lua_pushfstring(L, "%s: %s", dispatcher.name.data(), result.error.c_str());
+            failed = true;
+        }
+    }
+    return failed ? lua_error(L) : 0;
 }
 
 void pushDispatcherBindAction(lua_State* L, const char* name, const char* arg) {
-    const std::string CODE = "return function() return hl.plugin.scrolloverview._dispatch(\"" + std::string{name} + "\", \"" + std::string{arg} + "\") end";
+    static constexpr const char* CODE =
+        "local name, arg = ...; return function() return hl.plugin.scrolloverview._dispatch(name, arg) end";
 
-    if (luaL_loadstring(L, CODE.c_str()) != LUA_OK)
+    if (luaL_loadstring(L, CODE) != LUA_OK)
         lua_error(L);
 
-    if (lua_pcall(L, 0, 1, 0) != LUA_OK)
+    lua_pushstring(L, name);
+    lua_pushstring(L, arg);
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK)
         lua_error(L);
 }
 
@@ -314,8 +322,10 @@ int configureLua(lua_State* L) {
 
     if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
         const char* err = lua_tostring(L, -1);
-        lua_pop(L, 2);
-        return luaL_error(L, "configure: %s", err ? err : "hl.config failed");
+        lua_pushfstring(L, "configure: %s", err ? err : "hl.config failed");
+        lua_remove(L, -2);
+        lua_remove(L, -2);
+        return lua_error(L);
     }
 
     lua_pop(L, 1);
@@ -339,35 +349,41 @@ int gestureLua(lua_State* L) {
     lua_getfield(L, 1, "direction");
     if (!lua_isstring(L, -1))
         return luaL_error(L, "gesture: 'direction' (string) is required");
-    const std::string DIRECTION = lua_tostring(L, -1);
-    lua_pop(L, 1);
 
-    lua_getfield(L, 1, "action");
-    const std::string ACTION = lua_isstring(L, -1) ? lua_tostring(L, -1) : "overview";
-    lua_pop(L, 1);
-
-    // accept either "mods" or "mod"
-    lua_getfield(L, 1, "mods");
-    if (lua_isnil(L, -1)) {
+    // Leave C++ scopes before lua_error performs its longjmp.
+    bool failed = false;
+    {
+        const std::string DIRECTION = lua_tostring(L, -1);
         lua_pop(L, 1);
-        lua_getfield(L, 1, "mod");
+
+        lua_getfield(L, 1, "action");
+        const std::string ACTION = lua_isstring(L, -1) ? lua_tostring(L, -1) : "overview";
+        lua_pop(L, 1);
+
+        // accept either "mods" or "mod"
+        lua_getfield(L, 1, "mods");
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_getfield(L, 1, "mod");
+        }
+        const std::string MODS = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+        lua_pop(L, 1);
+
+        lua_getfield(L, 1, "scale");
+        const float SCALE = lua_isnumber(L, -1) ? sc<float>(lua_tonumber(L, -1)) : 1.F;
+        lua_pop(L, 1);
+
+        lua_getfield(L, 1, "disable_inhibit");
+        const bool DISABLE_INHIBIT = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+
+        const auto result = g_gestureRegistrar(FINGERS, DIRECTION, ACTION, MODS, SCALE, DISABLE_INHIBIT);
+        if (!result.success) {
+            lua_pushfstring(L, "gesture: %s", result.error.c_str());
+            failed = true;
+        }
     }
-    const std::string MODS = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-
-    lua_getfield(L, 1, "scale");
-    const float SCALE = lua_isnumber(L, -1) ? sc<float>(lua_tonumber(L, -1)) : 1.F;
-    lua_pop(L, 1);
-
-    lua_getfield(L, 1, "disable_inhibit");
-    const bool DISABLE_INHIBIT = lua_toboolean(L, -1);
-    lua_pop(L, 1);
-
-    const auto result = g_gestureRegistrar(FINGERS, DIRECTION, ACTION, MODS, SCALE, DISABLE_INHIBIT);
-    if (!result.success)
-        return luaL_error(L, "gesture: %s", result.error.c_str());
-
-    return 0;
+    return failed ? lua_error(L) : 0;
 }
 
 }
