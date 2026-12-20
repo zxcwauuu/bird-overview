@@ -24,6 +24,7 @@
 #include "Config.hpp"
 #include "DropIndicator.hpp"
 #include "IOverview.hpp"
+#include "SwipeState.hpp"
 #include "WorkspaceLabels.hpp"
 
 class CMonitor;
@@ -368,20 +369,18 @@ class CScrollOverview : public IOverview {
     CHyprSignalListener             workspaceRemovedHook;
 
     struct SSwipeSnapshot {
-        bool                createdByGesture = false;
-        bool                wasClosing       = false;
-        bool                swipeClosing     = false; // true iff closing an already-open overview
-        float               initialScale     = 1.F;
-        float               initialScaleGoal = 1.F;
-        Vector2D            initialViewOffset     = {};
-        Vector2D            initialViewOffsetGoal = {};
-        size_t              initialViewportWorkspace = 0;
-        PHLWORKSPACEREF     initialStartedOn;
-        PHLWORKSPACEREF     initialActiveWorkspace;
-        PHLWINDOWREF        initialCloseOnWindow;
-        std::string         initialFocusSyncedFromWorkspaceKey;
-        bool                initialAltTabMode    = false;
-        Input::ModifierMask initialAltTabHoldMod = Input::HL_MODIFIER_ALT;
+        ScrollOverview::Swipe::SSwipeState state;
+        float                              initialScale     = 1.F;
+        float                              initialScaleGoal = 1.F;
+        Vector2D                           initialViewOffset     = {};
+        Vector2D                           initialViewOffsetGoal = {};
+        size_t                             initialViewportWorkspace = 0;
+        PHLWORKSPACEREF                    initialStartedOn;
+        PHLWORKSPACEREF                    initialActiveWorkspace;
+        PHLWINDOWREF                       initialCloseOnWindow;
+        std::string                        initialFocusSyncedFromWorkspaceKey;
+        bool                               initialAltTabMode    = false;
+        Input::ModifierMask                initialAltTabHoldMod = Input::HL_MODIFIER_ALT;
     };
 
     bool                             swipe = false;

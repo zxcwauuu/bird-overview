@@ -1,51 +1,35 @@
 #include "IOverview.hpp"
+#include "OverviewSessions.hpp"
 
 #include <algorithm>
 
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 
-static std::vector<SP<IOverview>> g_scrollOverviews;
-static std::vector<WP<IOverview>> g_crossMonitorDragSession;
-static std::vector<WP<IOverview>> g_altTabSession;
-
-static void pruneAltTabSession() {
-    std::erase_if(g_altTabSession, [](const auto& ref) {
-        const auto overview = ref.lock();
-        return !overview || std::ranges::find(g_scrollOverviews, overview) == g_scrollOverviews.end();
-    });
-}
-
-static void pruneCrossMonitorDragSession() {
-    std::erase_if(g_crossMonitorDragSession, [](const auto& ref) {
-        const auto overview = ref.lock();
-        return !overview || std::ranges::find(g_scrollOverviews, overview) == g_scrollOverviews.end();
-    });
-
-    if (g_crossMonitorDragSession.size() < 2)
-        g_crossMonitorDragSession.clear();
-}
+static ScrollOverview::Sessions::COverviewSessionRegistry<SP<IOverview>, WP<IOverview>> g_sessions;
 
 const std::vector<SP<IOverview>>& scrollOverviews() {
-    return g_scrollOverviews;
+    return g_sessions.overviews();
 }
 
 SP<IOverview> scrollOverviewForMonitor(PHLMONITOR monitor) {
     if (!monitor)
         return {};
 
-    const auto IT = std::ranges::find_if(g_scrollOverviews, [&monitor](const auto& overview) {
+    const auto& overviews = g_sessions.overviews();
+    const auto  IT        = std::ranges::find_if(overviews, [&monitor](const auto& overview) {
         return overview && overview->pMonitor.lock() == monitor;
     });
-    return IT == g_scrollOverviews.end() ? SP<IOverview>{} : *IT;
+    return IT == overviews.end() ? SP<IOverview>{} : *IT;
 }
 
 SP<IOverview> scrollOverviewAt(const Vector2D& point) {
-    const auto IT = std::ranges::find_if(g_scrollOverviews, [&point](const auto& overview) {
+    const auto& overviews = g_sessions.overviews();
+    const auto  IT        = std::ranges::find_if(overviews, [&point](const auto& overview) {
         const auto monitor = overview ? overview->pMonitor.lock() : PHLMONITOR{};
         return monitor && monitor->logicalBox().containsPoint(point);
     });
-    return IT == g_scrollOverviews.end() ? SP<IOverview>{} : *IT;
+    return IT == overviews.end() ? SP<IOverview>{} : *IT;
 }
 
 SP<IOverview> activeScrollOverview() {
@@ -54,147 +38,64 @@ SP<IOverview> activeScrollOverview() {
             return overview;
     }
 
-    if (g_pScrollOverview && std::ranges::find(g_scrollOverviews, g_pScrollOverview) != g_scrollOverviews.end())
+    if (g_sessions.contains(g_pScrollOverview))
         return g_pScrollOverview;
 
-    return g_scrollOverviews.empty() ? SP<IOverview>{} : g_scrollOverviews.front();
+    const auto& overviews = g_sessions.overviews();
+    return overviews.empty() ? SP<IOverview>{} : overviews.front();
 }
 
 void closeAll() {
-    const auto overviews = g_scrollOverviews;
-    for (const auto& overview : overviews) {
-        if (overview)
-            overview->close();
-    }
+    g_sessions.closeAll([](const SP<IOverview>& overview) { overview->close(); });
 }
 
 void registerScrollOverview(const SP<IOverview>& overview) {
-    if (!overview || std::ranges::find(g_scrollOverviews, overview) != g_scrollOverviews.end())
-        return;
-
-    g_scrollOverviews.emplace_back(overview);
-    g_pScrollOverview = overview;
+    if (g_sessions.registerOverview(overview))
+        g_pScrollOverview = overview;
 }
 
 void unregisterScrollOverview(IOverview* overview) {
     if (!overview)
         return;
 
-    const auto IT = std::ranges::find_if(g_scrollOverviews, [overview](const auto& candidate) { return candidate.get() == overview; });
-    if (IT == g_scrollOverviews.end())
-        return;
-
     // Destruction can report damage and re-enter the registry through hooks.
     // Keep the overview alive until both the registry and context are updated.
-    const auto REMOVED = *IT;
-    removeFromCrossMonitorDragSession(overview);
-    removeFromAltTabSession(overview);
-    std::erase_if(g_scrollOverviews, [overview](const auto& candidate) { return candidate.get() == overview; });
+    const auto REMOVED = g_sessions.unregisterOverview(overview);
+    if (!REMOVED)
+        return;
+
     g_pScrollOverview = activeScrollOverview();
 }
 
 void clearScrollOverviews() {
-    g_crossMonitorDragSession.clear();
-    g_altTabSession.clear();
-    auto overviews = std::move(g_scrollOverviews);
-    g_scrollOverviews.clear();
+    auto overviews = g_sessions.clearAll();
     g_pScrollOverview.reset();
     overviews.clear();
 }
 
 void markCrossMonitorDragSession(IOverview* source, const SP<IOverview>& destination) {
-    if (!source || !destination || source == destination.get())
-        return;
-
-    pruneCrossMonitorDragSession();
-
-    const auto SOURCE = std::ranges::find_if(g_scrollOverviews, [source](const auto& overview) { return overview.get() == source; });
-    if (SOURCE == g_scrollOverviews.end() || std::ranges::find(g_scrollOverviews, destination) == g_scrollOverviews.end())
-        return;
-
-    const bool SOURCEINSESSION = std::ranges::any_of(g_crossMonitorDragSession, [source](const auto& ref) { return ref.lock().get() == source; });
-    if (!SOURCEINSESSION)
-        g_crossMonitorDragSession = {WP<IOverview>{*SOURCE}};
-
-    const bool DESTINATIONINSESSION = std::ranges::any_of(g_crossMonitorDragSession, [&destination](const auto& ref) { return ref.lock() == destination; });
-    if (!DESTINATIONINSESSION)
-        g_crossMonitorDragSession.emplace_back(destination);
+    g_sessions.markCrossMonitorDragSession(source, destination);
 }
 
 bool closeCrossMonitorDragSession() {
-    pruneCrossMonitorDragSession();
-    if (g_crossMonitorDragSession.empty())
-        return false;
-
-    std::vector<SP<IOverview>> members;
-    members.reserve(g_crossMonitorDragSession.size());
-    for (const auto& ref : g_crossMonitorDragSession) {
-        if (const auto overview = ref.lock())
-            members.emplace_back(overview);
-    }
-
-    for (const auto& overview : members)
-        overview->close();
-
-    pruneCrossMonitorDragSession();
-    return true;
+    return g_sessions.closeCrossMonitorDragSession([](const SP<IOverview>& overview) { overview->close(); });
 }
 
 void removeFromCrossMonitorDragSession(IOverview* overview) {
-    if (!overview)
-        return;
-
-    std::erase_if(g_crossMonitorDragSession, [overview](const auto& ref) {
-        const auto member = ref.lock();
-        return !member || member.get() == overview || std::ranges::find(g_scrollOverviews, member) == g_scrollOverviews.end();
-    });
-    if (g_crossMonitorDragSession.size() < 2)
-        g_crossMonitorDragSession.clear();
+    g_sessions.removeFromCrossMonitorDragSession(overview);
 }
 
 void addToAltTabSession(IOverview* overview) {
-    if (!overview)
-        return;
-
-    pruneAltTabSession();
-
-    const auto IT = std::ranges::find_if(g_scrollOverviews, [overview](const auto& candidate) { return candidate.get() == overview; });
-    if (IT == g_scrollOverviews.end())
-        return;
-
-    const bool PRESENT = std::ranges::any_of(g_altTabSession, [overview](const auto& ref) { return ref.lock().get() == overview; });
-    if (!PRESENT)
-        g_altTabSession.emplace_back(*IT);
+    g_sessions.addToAltTabSession(overview);
 }
 
 void removeFromAltTabSession(IOverview* overview) {
-    if (!overview)
-        return;
-
-    std::erase_if(g_altTabSession, [overview](const auto& ref) {
-        const auto member = ref.lock();
-        return !member || member.get() == overview || std::ranges::find(g_scrollOverviews, member) == g_scrollOverviews.end();
-    });
+    g_sessions.removeFromAltTabSession(overview);
 }
 
 bool closeAltTabSession() {
-    pruneAltTabSession();
-    if (g_altTabSession.empty())
-        return false;
-
-    std::vector<SP<IOverview>> members;
-    members.reserve(g_altTabSession.size());
-    for (const auto& ref : g_altTabSession) {
-        if (const auto overview = ref.lock())
-            members.emplace_back(overview);
-    }
-
-    g_altTabSession.clear();
-
-    for (const auto& overview : members) {
+    return g_sessions.closeAltTabSession([](const SP<IOverview>& overview) {
         overview->setAltTabMode(false);
         overview->close();
-    }
-
-    return true;
+    });
 }

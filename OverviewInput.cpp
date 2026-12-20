@@ -51,14 +51,6 @@ static bool scrollKeybindIsThrottled() {
     return ScrollOverview::Compat::scrollBindElapsedMs() < ScrollOverview::Config::getValue<int>("binds:scroll_event_delay");
 }
 
-static float hyprlerp(const float& from, const float& to, const float perc) {
-    return (to - from) * perc + from;
-}
-
-static Vector2D hyprlerp(const Vector2D& from, const Vector2D& to, const float perc) {
-    return Vector2D{hyprlerp(from.x, to.x, perc), hyprlerp(from.y, to.y, perc)};
-}
-
 void CScrollOverview::setupInputListeners() {
     mouseMoveHook = Event::bus()->m_events.input.mouse.move.listen([this](Vector2D pos, Event::SCallbackInfo& info) { onMouseMove(pos, info); });
     touchMoveHook = Event::bus()->m_events.input.touch.motion.listen([this](ITouch::SMotionEvent event, Event::SCallbackInfo& info) { onTouchMove(event, info); });
@@ -913,11 +905,10 @@ void CScrollOverview::beginSwipe(bool createdByGesture) {
 
     const auto MONITOR     = pMonitor.lock();
     const bool WAS_CLOSING = closing;
+    const auto SWIPE_STATE = ScrollOverview::Swipe::beginSwipeTransition(createdByGesture, WAS_CLOSING);
 
     SSwipeSnapshot snap;
-    snap.createdByGesture                   = createdByGesture;
-    snap.wasClosing                         = WAS_CLOSING;
-    snap.swipeClosing                       = !createdByGesture && !WAS_CLOSING;
+    snap.state                              = SWIPE_STATE;
     snap.initialScale                       = scale->value();
     snap.initialScaleGoal                   = scale->goal();
     snap.initialViewOffset                  = viewOffset->value();
@@ -931,10 +922,10 @@ void CScrollOverview::beginSwipe(bool createdByGesture) {
     snap.initialAltTabHoldMod               = altTabHoldMod;
 
     m_swipeSnapshot = std::move(snap);
-    m_isSwiping     = true;
-    swipe           = true;
+    m_isSwiping     = SWIPE_STATE.isSwiping;
+    swipe           = SWIPE_STATE.isSwiping;
 
-    if (!createdByGesture && WAS_CLOSING) {
+    if (SWIPE_STATE.cancelPendingCloseRemoval) {
         scale->setCallbackOnEnd({});
         if (closeRemovalIdle) {
             wl_event_source_remove(closeRemovalIdle);
@@ -974,25 +965,23 @@ void CScrollOverview::resetSwipe() {
 }
 
 void CScrollOverview::onSwipeUpdate(double delta) {
-    if (closeApplied)
+    const bool CLOSING_SWIPE = m_swipeSnapshot ? m_swipeSnapshot->state.swipeClosing : closing;
+    const auto NEW_SCALE = ScrollOverview::Swipe::computeSwipeScale(
+        delta, ScrollOverview::Config::getGestureDistance(pMonitor.lock()), ScrollOverview::Config::getScale(pMonitor.lock()), CLOSING_SWIPE, closeApplied);
+    if (!NEW_SCALE)
         return;
 
-    const int DISTANCE = ScrollOverview::Config::getGestureDistance(pMonitor.lock());
-
     m_isSwiping = true;
-
-    const bool  CLOSING_SWIPE = m_swipeSnapshot ? m_swipeSnapshot->swipeClosing : closing;
-    const float PERC          = CLOSING_SWIPE ? 1.0 - std::clamp(delta / sc<double>(DISTANCE), 0.0, 1.0) : std::clamp(delta / sc<double>(DISTANCE), 0.0, 1.0);
-
-    scale->setValueAndWarp(hyprlerp(1.F, ScrollOverview::Config::getScale(pMonitor.lock()), PERC));
+    scale->setValueAndWarp(*NEW_SCALE);
 }
 
 void CScrollOverview::onSwipeEnd() {
-    m_isSwiping     = false;
-    swipe           = false;
-    const auto snap = std::exchange(m_swipeSnapshot, std::nullopt);
+    m_isSwiping      = false;
+    swipe            = false;
+    const auto snap  = std::exchange(m_swipeSnapshot, std::nullopt);
+    const auto state = snap ? std::optional{snap->state} : std::nullopt;
 
-    if (snap ? snap->swipeClosing : closing) {
+    if (ScrollOverview::Swipe::finishSwipeTransition(state, closing) == ScrollOverview::Swipe::ESwipeEndAction::CommitClose) {
         selectHoveredWorkspace();
         close();
         return;
@@ -1004,13 +993,14 @@ void CScrollOverview::onSwipeEnd() {
 }
 
 void CScrollOverview::onSwipeCancel() {
-    m_isSwiping     = false;
-    swipe           = false;
-    const auto snap = std::exchange(m_swipeSnapshot, std::nullopt);
-    if (!snap)
+    m_isSwiping       = false;
+    swipe             = false;
+    const auto snap   = std::exchange(m_swipeSnapshot, std::nullopt);
+    const auto action = ScrollOverview::Swipe::cancelSwipeTransition(snap ? std::optional{snap->state} : std::nullopt);
+    if (action == ScrollOverview::Swipe::ESwipeCancelAction::None)
         return;
 
-    if (snap->createdByGesture) {
+    if (action == ScrollOverview::Swipe::ESwipeCancelAction::DismissTransient) {
         dismissTransient();
         return;
     }
@@ -1026,7 +1016,7 @@ void CScrollOverview::onSwipeCancel() {
             changeOverviewWorkspace(MONITOR, INITIAL_WS);
     }
 
-    if (snap->wasClosing) {
+    if (action == ScrollOverview::Swipe::ESwipeCancelAction::RestoreClosing) {
         dismissTransient();
         return;
     }

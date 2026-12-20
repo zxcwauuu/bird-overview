@@ -16,13 +16,14 @@
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 
-#include <regex>
 #include <cmath>
 
 extern "C" {
 #include <lauxlib.h>
 #include <lua.h>
 }
+
+#include "ConfigValidation.hpp"
 
 namespace {
 
@@ -38,7 +39,6 @@ using TArgValidator = bool (*)(std::string_view);
 
 struct SDispatcher {
     std::string_view                    name;
-    std::regex                          argPattern;
     std::string_view                    defaultArg;
     std::string_view                    typeArgError;
     std::string_view                    invalidArgError;
@@ -47,10 +47,7 @@ struct SDispatcher {
     lua_CFunction                       luaFunction  = nullptr;
 
     bool isArgValid(const std::string_view arg) const {
-        if (argValidator)
-            return argValidator(arg);
-
-        return std::regex_match(arg.begin(), arg.end(), argPattern);
+        return argValidator && argValidator(arg);
     }
 };
 
@@ -58,52 +55,52 @@ SDispatcher* findDispatcher(const std::string_view name) {
     static SDispatcher registrations[] = {
         {
             .name            = "overview",
-            .argPattern      = std::regex{R"(^(select|(toggle|on|open|enable|off|close|disable|alttab|alttab_prev|alttab_floor|alttab_floor_prev)([ \t]+(all|[^ \t"\\]+))?)$)"},
             .defaultArg      = "toggle",
             .typeArgError    = "expected an optional string argument; did you forget quotes around it?",
             .invalidArgError = "expected select or toggle/open/close/alttab/alttab_prev/alttab_floor/alttab_floor_prev [monitor|all] (aliases: on, enable, off, disable)",
+            .argValidator    = &ScrollOverview::ConfigValidation::isOverviewArgValid,
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "overview"); },
         },
         {
             .name            = "navigate",
-            .argPattern      = std::regex{"^(left|right|up|down)$"},
             .typeArgError    = "expected a string argument",
             .invalidArgError = "expected one of: left, right, up, down",
+            .argValidator    = &ScrollOverview::ConfigValidation::isNavigateArgValid,
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "navigate"); },
         },
         {
             .name            = "window",
-            .argPattern      = std::regex{"^(select|close)$"},
             .typeArgError    = "expected a string argument",
             .invalidArgError = "expected one of: select, close",
+            .argValidator    = &ScrollOverview::ConfigValidation::isWindowArgValid,
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "window"); },
         },
         {
             .name            = "floor",
-            .argPattern      = std::regex{"^([1-9][0-9]*|up|down|prev|next)$"},
             .typeArgError    = "expected a string argument",
             .invalidArgError = "expected a positive floor number or one of: up, down, prev, next",
+            .argValidator    = &ScrollOverview::ConfigValidation::isFloorArgValid,
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "floor"); },
         },
         {
             .name            = "movetofloor",
-            .argPattern      = std::regex{R"(^([1-9][0-9]*|up|down|prev|next)([ \t]+silent)?$)"},
             .typeArgError    = "expected a string argument",
             .invalidArgError = "expected a positive floor number or up/down/prev/next with optional 'silent'",
+            .argValidator    = &ScrollOverview::ConfigValidation::isMoveToFloorArgValid,
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "movetofloor"); },
         },
         {
             .name            = "workspace",
-            .argPattern      = std::regex{"^[1-9][0-9]*$"},
             .typeArgError    = "expected a string argument",
             .invalidArgError = "expected a positive workspace slot number",
+            .argValidator    = &ScrollOverview::ConfigValidation::isWorkspaceArgValid,
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "workspace"); },
         },
         {
             .name            = "movetoworkspace",
-            .argPattern      = std::regex{R"(^[1-9][0-9]*([ \t]+silent)?$)"},
             .typeArgError    = "expected a string argument",
             .invalidArgError = "expected a positive workspace slot number with optional 'silent'",
+            .argValidator    = &ScrollOverview::ConfigValidation::isMoveToWorkspaceArgValid,
             .luaFunction     = [](lua_State* L) { return dispatcherFactoryLua(L, "movetoworkspace"); },
         },
     };
@@ -116,29 +113,16 @@ int runDispatcherNow(lua_State* L, const SDispatcher& dispatcher, const char* ar
     if (!dispatcher.dispatcher)
         return luaL_error(L, "%s: dispatcher is not registered", dispatcher.name.data());
 
-    // Leave C++ scopes before lua_error performs its longjmp.
-    bool failed = false;
-    {
+    return ScrollOverview::ConfigValidation::invokeWithSafeLuaError(L, [&dispatcher, arg]() -> std::optional<std::string> {
         const auto result = dispatcher.dispatcher(arg);
-        if (!result.success) {
-            lua_pushfstring(L, "%s: %s", dispatcher.name.data(), result.error.c_str());
-            failed = true;
-        }
-    }
-    return failed ? lua_error(L) : 0;
+        if (!result.success)
+            return std::string{dispatcher.name} + ": " + result.error;
+        return std::nullopt;
+    });
 }
 
 void pushDispatcherBindAction(lua_State* L, const char* name, const char* arg) {
-    static constexpr const char* CODE =
-        "local name, arg = ...; return function() return hl.plugin.scrolloverview._dispatch(name, arg) end";
-
-    if (luaL_loadstring(L, CODE) != LUA_OK)
-        lua_error(L);
-
-    lua_pushstring(L, name);
-    lua_pushstring(L, arg);
-    if (lua_pcall(L, 2, 1, 0) != LUA_OK)
-        lua_error(L);
+    ScrollOverview::ConfigValidation::pushBindActionClosure(L, name, arg);
 }
 
 int runDispatcherActionLua(lua_State* L) {
@@ -288,17 +272,13 @@ int configureLua(lua_State* L) {
         if (lua_type(L, -1) != LUA_TSTRING || lua_rawlen(L, -1) == 0)
             return luaL_error(L, "configure: output must be a non-empty monitor name");
 
-        // Leave C++ scopes before lua_error performs its longjmp.
-        bool failed = false;
-        {
+        return ScrollOverview::ConfigValidation::invokeWithSafeLuaError(L, [L]() -> std::optional<std::string> {
             const std::string output = lua_tostring(L, -1);
             lua_pop(L, 1);
-            if (const auto error = configureMonitor(L, output)) {
-                lua_pushfstring(L, "configure: output %s: %s", output.c_str(), error->c_str());
-                failed = true;
-            }
-        }
-        return failed ? lua_error(L) : 0;
+            if (const auto error = configureMonitor(L, output))
+                return "configure: output " + output + ": " + *error;
+            return std::nullopt;
+        });
     }
     lua_pop(L, 1);
 
@@ -350,9 +330,7 @@ int gestureLua(lua_State* L) {
     if (!lua_isstring(L, -1))
         return luaL_error(L, "gesture: 'direction' (string) is required");
 
-    // Leave C++ scopes before lua_error performs its longjmp.
-    bool failed = false;
-    {
+    return ScrollOverview::ConfigValidation::invokeWithSafeLuaError(L, [L, FINGERS]() -> std::optional<std::string> {
         const std::string DIRECTION = lua_tostring(L, -1);
         lua_pop(L, 1);
 
@@ -378,12 +356,10 @@ int gestureLua(lua_State* L) {
         lua_pop(L, 1);
 
         const auto result = g_gestureRegistrar(FINGERS, DIRECTION, ACTION, MODS, SCALE, DISABLE_INHIBIT);
-        if (!result.success) {
-            lua_pushfstring(L, "gesture: %s", result.error.c_str());
-            failed = true;
-        }
-    }
-    return failed ? lua_error(L) : 0;
+        if (!result.success)
+            return "gesture: " + result.error;
+        return std::nullopt;
+    });
 }
 
 }

@@ -694,10 +694,10 @@ void CScrollOverview::close(ECloseMode mode) {
 
         closeRemovalPending = true;
         scale->setCallbackOnEnd([this](auto) {
-            if (!dragCancelledAwaitingRelease)
+            if (ScrollOverview::Swipe::shouldScheduleImmediateCloseRemoval(false, dragCancelledAwaitingRelease))
                 scheduleCloseRemoval();
         });
-        if (!scale->isBeingAnimated() && !dragCancelledAwaitingRelease)
+        if (ScrollOverview::Swipe::shouldScheduleImmediateCloseRemoval(scale->isBeingAnimated(), dragCancelledAwaitingRelease))
             scheduleCloseRemoval();
     };
 
